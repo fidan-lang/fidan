@@ -91,10 +91,14 @@ pub unsafe extern "C" fn fidan_vm_free(vm: *mut FidanVm) {
 
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn fidan_vm_set_base_dir(vm: *mut FidanVm, path: *const c_char) -> i8 {
-    if vm.is_null() || path.is_null() {
+    if vm.is_null() {
         return 0;
     }
     let vm = &mut *vm;
+    if path.is_null() {
+        vm.set_error("base directory path is null");
+        return 0;
+    }
     let raw = match CStr::from_ptr(path).to_str() {
         Ok(raw) => raw,
         Err(_) => {
@@ -124,10 +128,14 @@ pub unsafe extern "C" fn fidan_eval(
     source: *const u8,
     len: usize,
 ) -> *mut FidanValue {
-    if vm.is_null() || source.is_null() {
+    if vm.is_null() {
         return ptr::null_mut();
     }
     let vm = &mut *vm;
+    if source.is_null() {
+        vm.set_error("source is null");
+        return ptr::null_mut();
+    }
     let bytes = std::slice::from_raw_parts(source, len);
     let src = match std::str::from_utf8(bytes) {
         Ok(src) => src,
@@ -157,10 +165,14 @@ pub unsafe extern "C" fn fidan_eval(
 
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn fidan_eval_file(vm: *mut FidanVm, path: *const c_char) -> *mut FidanValue {
-    if vm.is_null() || path.is_null() {
+    if vm.is_null() {
         return ptr::null_mut();
     }
     let vm = &mut *vm;
+    if path.is_null() {
+        vm.set_error("file path is null");
+        return ptr::null_mut();
+    }
     let raw_path = match CStr::from_ptr(path).to_str() {
         Ok(path) => path,
         Err(_) => {
@@ -344,6 +356,72 @@ mod tests {
             let text = CStr::from_ptr(err).to_str().expect("utf-8 error text");
             assert!(!text.is_empty());
             fidan_vm_free(vm);
+        }
+    }
+
+    unsafe fn assert_vm_error(vm: *const FidanVm, expected: &str) {
+        let error = fidan_vm_last_error(vm);
+        assert!(!error.is_null(), "expected a VM error: {expected}");
+        let message = CStr::from_ptr(error).to_str().expect("UTF-8 VM error");
+        assert_eq!(message, expected);
+    }
+
+    unsafe fn check_null_argument_error(operation: impl Fn(*mut FidanVm), expected: &str) {
+        for stale in [false, true] {
+            let vm = fidan_vm_new();
+            assert!(!vm.is_null());
+            assert!(fidan_vm_last_error(vm).is_null());
+            if stale {
+                let invalid = [0xff_u8];
+                assert!(fidan_eval(vm, invalid.as_ptr(), invalid.len()).is_null());
+                assert_vm_error(vm, "source is not valid UTF-8");
+            }
+            operation(vm);
+            assert_vm_error(vm, expected);
+            fidan_vm_free(vm);
+        }
+    }
+
+    #[test]
+    fn null_source_records_vm_error() {
+        unsafe {
+            for len in [0, 1] {
+                check_null_argument_error(
+                    |vm| assert!(fidan_eval(vm, ptr::null(), len).is_null()),
+                    "source is null",
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn null_file_path_records_vm_error() {
+        unsafe {
+            check_null_argument_error(
+                |vm| assert!(fidan_eval_file(vm, ptr::null()).is_null()),
+                "file path is null",
+            );
+        }
+    }
+
+    #[test]
+    fn null_base_directory_records_vm_error() {
+        unsafe {
+            check_null_argument_error(
+                |vm| assert_eq!(fidan_vm_set_base_dir(vm, ptr::null()), 0),
+                "base directory path is null",
+            );
+        }
+    }
+
+    #[test]
+    fn null_vm_returns_failure() {
+        unsafe {
+            let vm = ptr::null_mut();
+            assert!(fidan_eval(vm, ptr::null(), 0).is_null());
+            assert!(fidan_eval_file(vm, ptr::null()).is_null());
+            assert_eq!(fidan_vm_set_base_dir(vm, ptr::null()), 0);
+            assert!(fidan_vm_last_error(vm).is_null());
         }
     }
 
