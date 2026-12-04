@@ -1,3 +1,4 @@
+use fidan_lexer::{Token, TokenKind};
 use fidan_source::SourceFile;
 
 #[derive(Debug, Clone)]
@@ -7,45 +8,33 @@ pub struct FmtComment {
     pub inline: bool,
 }
 
-pub fn collect_comments(file: &SourceFile) -> Vec<FmtComment> {
+pub fn collect_comments(file: &SourceFile, tokens: &[Token]) -> Vec<FmtComment> {
     let src = file.src.as_ref();
+    let mut string_spans = tokens
+        .iter()
+        .filter(|token| {
+            matches!(
+                token.kind,
+                TokenKind::LitString(_) | TokenKind::LitRawString(_)
+            )
+        })
+        .map(|token| token.span)
+        .peekable();
     let mut comments = Vec::new();
     let mut pos = 0usize;
 
     while pos < src.len() {
+        if let Some(span) = string_spans
+            .peek()
+            .filter(|span| span.start as usize == pos)
+        {
+            pos = span.end as usize;
+            string_spans.next();
+            continue;
+        }
+
         let rest = &src[pos..];
-
-        if rest.starts_with("r\"") {
-            pos += 2;
-            while pos < src.len() {
-                let ch = src[pos..].chars().next().expect("char boundary");
-                pos += ch.len_utf8();
-                if ch == '"' {
-                    break;
-                }
-            }
-            continue;
-        }
-
         let ch = rest.chars().next().expect("char boundary");
-        if ch == '"' {
-            pos += 1;
-            while pos < src.len() {
-                let inner = &src[pos..];
-                let inner_ch = inner.chars().next().expect("char boundary");
-                pos += inner_ch.len_utf8();
-                match inner_ch {
-                    '\\' if pos < src.len() => {
-                        let escaped = src[pos..].chars().next().expect("char boundary");
-                        pos += escaped.len_utf8();
-                    }
-                    '"' => break,
-                    _ => {}
-                }
-            }
-            continue;
-        }
-
         if ch == '#' {
             let start = pos;
             let inline = has_code_before_on_line(src, start);
@@ -138,16 +127,20 @@ pub fn normalize_comment_lines(text: &str) -> Vec<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use fidan_source::{FileId, SourceFile};
+    use fidan_lexer::{Lexer, SymbolInterner};
+    use fidan_source::FileId;
+    use std::sync::Arc;
+
+    fn comments_in(src: &str) -> Vec<FmtComment> {
+        let file = SourceFile::new(FileId(0), "<comments>", src);
+        let (tokens, _) = Lexer::new(&file, Arc::new(SymbolInterner::new())).tokenise();
+        collect_comments(&file, &tokens)
+    }
 
     #[test]
     fn collects_line_and_block_comments_without_confusing_strings() {
-        let file = SourceFile::new(
-            FileId(0),
-            "<comments>",
-            "var x = \"# nope\"\n# heading\nvar y = 2 # tail\n#/ block\n  keep\n/#\n",
-        );
-        let comments = collect_comments(&file);
+        let comments =
+            comments_in("var x = \"# nope\"\n# heading\nvar y = 2 # tail\n#/ block\n  keep\n/#\n");
         assert_eq!(comments.len(), 3);
         assert_eq!(comments[0].text, "# heading");
         assert!(!comments[0].inline);
@@ -158,8 +151,7 @@ mod tests {
 
     #[test]
     fn raw_strings_do_not_start_comments() {
-        let file = SourceFile::new(FileId(0), "<raw>", "print(r\"\\n # kept raw\")\n# real\n");
-        let comments = collect_comments(&file);
+        let comments = comments_in("print(r\"\\n # kept raw\")\n# real\n");
         assert_eq!(comments.len(), 1);
         assert_eq!(comments[0].text, "# real");
     }

@@ -46,8 +46,8 @@ use std::sync::Arc;
 pub fn format_source(src: &str, opts: &FormatOptions) -> String {
     let interner = Arc::new(SymbolInterner::new());
     let file = SourceFile::new(FileId(0), "<fmt>", src);
-    let comments = collect_comments(&file);
     let (tokens, _lex_diags) = Lexer::new(&file, Arc::clone(&interner)).tokenise();
+    let comments = collect_comments(&file, &tokens);
     let (module, _parse_diags) = fidan_parser::parse(&tokens, FileId(0), Arc::clone(&interner));
     let mut p = printer::Printer::new(&module.arena, &interner, opts, &file, comments);
     emit_module(&mut p, &module);
@@ -401,6 +401,14 @@ var x=1 # tail
         let expected = "## heading\nvar x = 1  # tail\n#/ block\n   keep\n/#\n";
         assert_eq!(fmt(src), expected);
         assert_idempotent(expected);
+    }
+
+    #[test]
+    fn ignores_comment_markers_in_interpolated_strings() {
+        for marker in ["#", "#/"] {
+            let src = format!("var text = \"tag: {{\"{marker}fidan\"}}\"  # keep\nvar next = 1\n");
+            assert_eq!(fmt(&src), src);
+        }
     }
 
     #[test]
