@@ -408,6 +408,21 @@ var x=1 # tail
         for marker in ["#", "#/"] {
             let src = format!("var text = \"tag: {{\"{marker}fidan\"}}\"  # keep\nvar next = 1\n");
             assert_eq!(fmt(&src), src);
+            assert_idempotent(&src);
+        }
+    }
+
+    #[test]
+    fn preserves_real_comments_inside_interpolation_expressions() {
+        for src in [
+            r##"var text = "tag: {"fidan\"nested" #/ keep /#}""##,
+            r##"var text = "tag: {r"#/ literal" #/ keep /#}""##,
+            r##"var text = "tag: {"# literal" #/ outer #/ nested /# keep /#}""##,
+        ] {
+            let formatted = fmt(src);
+            assert!(formatted.contains("keep /#"), "{formatted}");
+            assert_eq!(formatted.matches("keep /#").count(), 1, "{formatted}");
+            assert_idempotent(&formatted);
         }
     }
 

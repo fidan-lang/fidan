@@ -10,7 +10,7 @@ pub struct FmtComment {
 
 pub fn collect_comments(file: &SourceFile, tokens: &[Token]) -> Vec<FmtComment> {
     let src = file.src.as_ref();
-    let mut string_spans = tokens
+    let mut strings = tokens
         .iter()
         .filter(|token| {
             matches!(
@@ -18,58 +18,32 @@ pub fn collect_comments(file: &SourceFile, tokens: &[Token]) -> Vec<FmtComment> 
                 TokenKind::LitString(_) | TokenKind::LitRawString(_)
             )
         })
-        .map(|token| token.span)
         .peekable();
     let mut comments = Vec::new();
     let mut pos = 0usize;
 
     while pos < src.len() {
-        if let Some(span) = string_spans
+        if let Some(token) = strings
             .peek()
-            .filter(|span| span.start as usize == pos)
+            .filter(|token| token.span.start as usize == pos)
         {
-            pos = span.end as usize;
-            string_spans.next();
+            if matches!(token.kind, TokenKind::LitString(_)) {
+                collect_interpolation_comments(
+                    src,
+                    token.span.start as usize,
+                    token.span.end as usize,
+                    &mut comments,
+                );
+            }
+            pos = token.span.end as usize;
+            strings.next();
             continue;
         }
 
         let rest = &src[pos..];
         let ch = rest.chars().next().expect("char boundary");
         if ch == '#' {
-            let start = pos;
-            let inline = has_code_before_on_line(src, start);
-            if rest.starts_with("#/") {
-                pos += 2;
-                let mut depth = 1u32;
-                while pos < src.len() && depth > 0 {
-                    let tail = &src[pos..];
-                    if tail.starts_with("#/") {
-                        depth += 1;
-                        pos += 2;
-                    } else if tail.starts_with("/#") {
-                        depth -= 1;
-                        pos += 2;
-                    } else {
-                        let nested = tail.chars().next().expect("char boundary");
-                        pos += nested.len_utf8();
-                    }
-                }
-            } else {
-                pos += 1;
-                while pos < src.len() {
-                    let inner = &src[pos..];
-                    let inner_ch = inner.chars().next().expect("char boundary");
-                    if inner_ch == '\n' {
-                        break;
-                    }
-                    pos += inner_ch.len_utf8();
-                }
-            }
-            comments.push(FmtComment {
-                start: start as u32,
-                text: src[start..pos].to_string(),
-                inline,
-            });
+            collect_comment(src, &mut pos, &mut comments);
             continue;
         }
 
@@ -77,6 +51,102 @@ pub fn collect_comments(file: &SourceFile, tokens: &[Token]) -> Vec<FmtComment> 
     }
 
     comments
+}
+
+fn collect_comment(src: &str, pos: &mut usize, comments: &mut Vec<FmtComment>) {
+    let start = *pos;
+    let inline = has_code_before_on_line(src, start);
+    let rest = &src[*pos..];
+    if rest.starts_with("#/") {
+        *pos += 2;
+        let mut depth = 1u32;
+        while *pos < src.len() && depth > 0 {
+            let tail = &src[*pos..];
+            if tail.starts_with("#/") {
+                depth += 1;
+                *pos += 2;
+            } else if tail.starts_with("/#") {
+                depth -= 1;
+                *pos += 2;
+            } else {
+                let nested = tail.chars().next().expect("char boundary");
+                *pos += nested.len_utf8();
+            }
+        }
+    } else {
+        *pos += 1;
+        while *pos < src.len() {
+            let inner = &src[*pos..];
+            let inner_ch = inner.chars().next().expect("char boundary");
+            if inner_ch == '\n' {
+                break;
+            }
+            *pos += inner_ch.len_utf8();
+        }
+    }
+    comments.push(FmtComment {
+        start: start as u32,
+        text: src[start..*pos].to_string(),
+        inline,
+    });
+}
+
+fn collect_interpolation_comments(
+    src: &str,
+    start: usize,
+    end: usize,
+    comments: &mut Vec<FmtComment>,
+) {
+    #[derive(Clone, Copy)]
+    enum Context {
+        String,
+        RawString,
+        Expression(usize),
+    }
+    let mut contexts = vec![Context::String];
+    let mut pos = start + 1;
+    // Lexer spans bound the outer literal; only interpolation expressions contain comments.
+    while pos < end && !contexts.is_empty() {
+        let ch = src[pos..].chars().next().expect("char boundary");
+        if matches!(contexts.last(), Some(Context::Expression(_))) && ch == '#' {
+            collect_comment(src, &mut pos, comments);
+            continue;
+        }
+        pos += ch.len_utf8();
+        match *contexts.last().expect("string context") {
+            Context::String => match ch {
+                '\\' if pos < end => pos += src[pos..].chars().next().unwrap().len_utf8(),
+                '"' => {
+                    contexts.pop();
+                }
+                '{' => contexts.push(Context::Expression(1)),
+                _ => {}
+            },
+            Context::RawString => {
+                if ch == '"' {
+                    contexts.pop();
+                }
+            }
+            Context::Expression(depth) => match ch {
+                '"' => contexts.push(Context::String),
+                'r' if src[pos..].starts_with('"')
+                    && src[..pos - 1]
+                        .chars()
+                        .next_back()
+                        .is_none_or(|c| !c.is_alphanumeric() && c != '_') =>
+                {
+                    pos += 1;
+                    contexts.push(Context::RawString);
+                }
+                '{' => *contexts.last_mut().unwrap() = Context::Expression(depth + 1),
+                '}' if depth == 1 => {
+                    contexts.pop();
+                }
+                '}' => *contexts.last_mut().unwrap() = Context::Expression(depth - 1),
+                _ => {}
+            },
+        }
+    }
 }
 
 fn has_code_before_on_line(src: &str, offset: usize) -> bool {
