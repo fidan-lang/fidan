@@ -78,7 +78,11 @@ fn make_fake_fidan(root: &Path, response_json: &str, capture_path: &Path) -> Pat
 fn run_mcp_request(envs: &[(&str, String)], request: Value) -> Value {
     let mut packet = serde_json::to_vec(&request).expect("serialize MCP request");
     packet.push(b'\n');
+    let packet = std::str::from_utf8(&packet).expect("JSON-RPC packet should be UTF-8");
+    run_mcp_raw_request(envs, packet)
+}
 
+fn run_mcp_raw_request(envs: &[(&str, String)], packet: &str) -> Value {
     let mut cmd = Command::new(env!("CARGO_BIN_EXE_fidan-ai-analysis-helper"));
     cmd.arg("mcp")
         .stdin(Stdio::piped())
@@ -91,7 +95,9 @@ fn run_mcp_request(envs: &[(&str, String)], request: Value) -> Value {
     let mut child = cmd.spawn().expect("spawn helper MCP server");
     {
         let stdin = child.stdin.as_mut().expect("helper stdin");
-        stdin.write_all(&packet).expect("write MCP packet");
+        stdin
+            .write_all(packet.as_bytes())
+            .expect("write MCP packet");
     }
 
     let output = child
@@ -289,6 +295,17 @@ fn mcp_tools_list_includes_phase_d_tools() {
             names.contains(&expected),
             "expected tools/list to include `{expected}`, got {names:?}"
         );
+    }
+
+    let explain = tools
+        .iter()
+        .find(|tool| tool["name"] == "explain_target_context")
+        .expect("explain_target_context tool");
+    for argument in ["line_start", "line_end"] {
+        let schema = &explain["inputSchema"]["properties"][argument];
+        assert_eq!(schema["type"], "integer");
+        assert_eq!(schema["minimum"], 1);
+        assert_eq!(schema["maximum"], usize::MAX as u64);
     }
 }
 
@@ -627,6 +644,14 @@ fn mcp_invalid_arguments_return_invalid_params_before_compiler_execution() {
         ),
         (
             "explain_target_context",
+            json!({"file": file, "line_start": 1.5}),
+        ),
+        (
+            "explain_target_context",
+            json!({"file": file, "line_start": 1e100}),
+        ),
+        (
+            "explain_target_context",
             json!({"file": file, "line_end": 0}),
         ),
         (
@@ -677,6 +702,102 @@ fn mcp_invalid_arguments_return_invalid_params_before_compiler_execution() {
     assert!(capture.exists());
 
     std::fs::remove_file(&file).ok();
+    std::fs::remove_dir_all(&root).ok();
+}
+
+#[test]
+fn mcp_every_listed_tool_is_recognized_by_argument_validation() {
+    let response = run_mcp_request(
+        &[],
+        json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "tools/list",
+            "params": {}
+        }),
+    );
+    let tools = response["result"]["tools"]
+        .as_array()
+        .expect("tools/list result array");
+    assert!(!tools.is_empty());
+
+    for (index, tool) in tools.iter().enumerate() {
+        let name = tool["name"].as_str().expect("advertised tool name");
+        let response = run_mcp_request(
+            &[],
+            json!({
+                "jsonrpc": "2.0",
+                "id": 100 + index,
+                "method": "tools/call",
+                "params": {
+                    "name": name,
+                    "arguments": {"__catalog_recognition_probe__": true}
+                }
+            }),
+        );
+        assert_eq!(
+            response["error"]["code"], -32602,
+            "advertised tool `{name}` was not validated: {response}"
+        );
+        let message = response["error"]["message"].as_str().unwrap_or_default();
+        assert!(
+            !message.contains("unsupported MCP tool"),
+            "advertised tool `{name}` was rejected by the name lookup: {message}"
+        );
+    }
+
+    let response = run_mcp_request(
+        &[],
+        json!({
+            "jsonrpc": "2.0",
+            "id": 200,
+            "method": "tools/call",
+            "params": {"name": "not_a_tool", "arguments": {}}
+        }),
+    );
+    assert_eq!(response["error"]["code"], -32602);
+    assert!(
+        response["error"]["message"]
+            .as_str()
+            .unwrap_or_default()
+            .contains("unsupported MCP tool")
+    );
+}
+
+#[test]
+fn mcp_integral_number_representations_reach_dispatch_as_integers() {
+    let root = make_temp_dir("mcp_integral_numbers_root");
+    let capture = root.join("capture.json");
+    let file = make_temp_program("mcp_integral_numbers", "print(1)\n");
+    let fake_fidan = make_fake_fidan(&root, &explain_context_response(&file, vec![]), &capture);
+    let envs = [("FIDAN_EXE", fake_fidan.display().to_string())];
+    let file = serde_json::to_string(&file.display().to_string()).expect("encode file path");
+
+    for representation in ["1", "1.0", "1e0"] {
+        std::fs::remove_file(&capture).ok();
+        let packet = format!(
+            r#"{{"jsonrpc":"2.0","id":300,"method":"tools/call","params":{{"name":"explain_target_context","arguments":{{"file":{file},"line_start":{representation},"line_end":{representation}}}}}}}"#
+        );
+        let response = run_mcp_raw_request(&envs, &packet);
+        assert_eq!(
+            response["result"]["isError"], false,
+            "representation `{representation}` was rejected: {response}"
+        );
+
+        let captured: Value =
+            serde_json::from_slice(&std::fs::read(&capture).expect("compiler request capture"))
+                .expect("parse compiler request");
+        assert_eq!(
+            captured["command"]["line_start"], 1,
+            "line_start was not normalized for `{representation}`"
+        );
+        assert_eq!(
+            captured["command"]["line_end"], 1,
+            "line_end was not normalized for `{representation}`"
+        );
+        assert_eq!(captured["command"]["kind"], "explain_context");
+    }
+
     std::fs::remove_dir_all(&root).ok();
 }
 
