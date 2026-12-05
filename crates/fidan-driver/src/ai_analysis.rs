@@ -145,16 +145,21 @@ pub struct AiSymbolInfo {
     pub matches: Vec<AiSymbolRef>,
 }
 
-/// A single node in the call graph — one action/method and its callees.
+/// One node in the call graph.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct AiCallNode {
-    /// Fully-qualified caller name (e.g. `"MyObject::my_method"` or `"greet"`).
+    /// Caller identity: top-level actions use `"name"`, object methods (with
+    /// constructors as `"ObjectName::new"`) use `"ObjectName::method"`, and
+    /// extension actions use `"TargetType::method"`.
     pub caller: String,
-    /// Names of actions/methods called inside this one, deduplicated.
+    /// Deduplicated call targets invoked inside this body. Statically resolved
+    /// object methods are emitted as `"OwnerType::method"`, while top-level
+    /// actions, builtins, and dynamic or unresolved calls are kept bare.
     pub callees: Vec<String>,
-    /// Source line where the action is declared.
+    /// Declaration line in the source file.
     pub line: usize,
-    /// True if the action appears to call itself (directly recursive).
+    /// True when this body invokes a statically resolved target whose identity
+    /// equals `caller`.
     pub is_recursive: bool,
 }
 
