@@ -180,10 +180,7 @@ fn should_skip_host_cpu_dispose(label: &str) -> bool {
     // `LLVMGetHostCPUName()` and `LLVMGetHostCPUFeatures()`. The helper is a
     // short-lived process, so we intentionally keep these two tiny buffers
     // alive until process exit rather than crashing native AOT builds.
-    if cfg!(windows) && matches!(label, "host CPU name" | "host CPU features") {
-        return true;
-    }
-    false
+    cfg!(windows) && matches!(label, "host CPU name" | "host CPU features")
 }
 
 fn current_host_triple() -> Result<String> {
