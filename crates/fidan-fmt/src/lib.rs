@@ -420,6 +420,11 @@ var x=1 # tail
             r##"var text = "tag: {"# literal" #/ outer #/ nested /# keep /#}""##,
         ] {
             let formatted = fmt(src);
+            assert_eq!(
+                formatted.trim_end(),
+                src,
+                "interpolation comment must stay inside its literal"
+            );
             assert!(formatted.contains("keep /#"), "{formatted}");
             assert_eq!(formatted.matches("keep /#").count(), 1, "{formatted}");
             assert_idempotent(&formatted);

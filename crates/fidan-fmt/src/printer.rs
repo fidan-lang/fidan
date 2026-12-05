@@ -64,6 +64,25 @@ impl<'a> Printer<'a> {
         )
     }
 
+    /// Keep a comment-bearing interpolation verbatim until its expressions own trivia.
+    pub fn take_commented_literal(&mut self, span: fidan_source::Span) -> Option<String> {
+        let first = self.next_comment
+            + self.comments[self.next_comment..]
+                .iter()
+                .position(|comment| comment.start >= span.start && comment.start < span.end)?;
+        let count = self.comments[first..]
+            .iter()
+            .take_while(|comment| comment.start < span.end)
+            .count();
+        let literal = self
+            .source
+            .src
+            .get(span.start as usize..span.end as usize)?
+            .to_string();
+        self.comments.drain(first..first + count);
+        Some(literal)
+    }
+
     // ── Output primitives ──────────────────────────────────────────────────
 
     /// Write a string fragment at the current position.
