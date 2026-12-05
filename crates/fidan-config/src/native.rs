@@ -31,7 +31,15 @@ pub fn runtime_directory(executable: &Path) -> PathBuf {
         .iter()
         .any(|name| directory.join(name).is_file())
     };
-    if has_runtime(directory) {
+    // A dependency directory can hold only the DLL while its static library is in the profile.
+    let has_static_runtime = [
+        "fidan_runtime.lib",
+        "libfidan_runtime.lib",
+        "libfidan_runtime.a",
+    ]
+    .iter()
+    .any(|name| directory.join(name).is_file());
+    if has_static_runtime {
         return directory.to_path_buf();
     }
     let profile = if directory.file_name().is_some_and(|name| name == "deps") {
@@ -70,6 +78,11 @@ mod tests {
         std::fs::create_dir_all(profile.join("build/test-hash/out")).unwrap();
         std::fs::create_dir_all(profile.join("deps")).unwrap();
         std::fs::write(profile.join("libfidan_runtime.a"), b"profile").unwrap();
+        std::fs::write(
+            profile.join("deps/fidan_runtime.dll"),
+            b"partial dependency outputs",
+        )
+        .unwrap();
         for binary in [
             "fidan",
             "deps/test-binary",
