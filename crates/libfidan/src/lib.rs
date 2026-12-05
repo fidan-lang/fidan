@@ -378,6 +378,14 @@ mod tests {
             }
             operation(vm);
             assert_vm_error(vm, expected);
+            let source = b"var result = 42\n";
+            let value = fidan_eval(vm, source.as_ptr(), source.len());
+            assert!(!value.is_null(), "VM must recover after a null argument");
+            assert!(
+                fidan_vm_last_error(vm).is_null(),
+                "success must clear the null-argument error"
+            );
+            fidan_value_free(value);
             fidan_vm_free(vm);
         }
     }
