@@ -379,6 +379,60 @@ fn mcp_get_call_chain_returns_graph() {
 }
 
 #[test]
+fn mcp_get_call_chain_preserves_qualified_object_methods() {
+    let root = make_temp_dir("mcp_qualified_call_graph_root");
+    let capture = root.join("capture.json");
+    let file = make_temp_program(
+        "mcp_qualified_call_graph",
+        "object First {\n    action run returns integer { return 1 }\n}\nobject Second {\n    action run returns integer { return 2 }\n}\n",
+    );
+    let fake_fidan = make_fake_fidan(
+        &root,
+        &analysis_response(AiAnalysisResult::CallGraph(AiCallGraph {
+            nodes: vec![
+                AiCallNode {
+                    caller: "First::run".to_string(),
+                    callees: vec![],
+                    line: 2,
+                    is_recursive: false,
+                },
+                AiCallNode {
+                    caller: "Second::run".to_string(),
+                    callees: vec!["First::run".to_string()],
+                    line: 5,
+                    is_recursive: false,
+                },
+            ],
+        })),
+        &capture,
+    );
+
+    let response = run_mcp_request(
+        &[("FIDAN_EXE", fake_fidan.display().to_string())],
+        json!({
+            "jsonrpc": "2.0",
+            "id": 3,
+            "method": "tools/call",
+            "params": {
+                "name": "get_call_chain",
+                "arguments": { "file": file }
+            }
+        }),
+    );
+
+    std::fs::remove_file(&file).ok();
+    std::fs::remove_dir_all(&root).ok();
+
+    let nodes = response["result"]["structuredContent"]["nodes"]
+        .as_array()
+        .expect("call graph nodes");
+    assert_eq!(nodes.len(), 2);
+    assert_eq!(nodes[0]["caller"], "First::run");
+    assert_eq!(nodes[1]["caller"], "Second::run");
+    assert_eq!(nodes[1]["callees"][0], "First::run");
+}
+
+#[test]
 fn mcp_get_type_info_returns_bindings() {
     let root = make_temp_dir("mcp_type_map_root");
     let capture = root.join("capture.json");

@@ -331,267 +331,337 @@ pub(crate) fn analyze_runtime_trace(
 
 // ── Call graph ────────────────────────────────────────────────────────────────
 
-/// Walk every action/method in the module and record which callees each one
-/// invokes.  The caller name is `"ObjectName::method"` for methods and just
-/// `"name"` for top-level actions.
+/// Walk every action and method in the module and record its call targets.
+///
+/// Top-level actions keep their bare `"name"`, object methods (with
+/// constructors as `"ObjectName::new"`) are qualified as `"ObjectName::method"`,
+/// and extension actions are qualified as `"TargetType::method"`. Method
+/// callees resolved from static types are emitted as `"OwnerType::method"`,
+/// while top-level actions, builtins, and dynamic or unresolved calls stay bare.
 fn build_call_graph(parsed: &ParsedFile) -> Vec<AiCallNode> {
-    let mut nodes = Vec::new();
-    for &iid in &parsed.module.items {
-        match parsed.module.arena.get_item(iid) {
-            Item::ActionDecl {
-                name,
-                params,
-                body,
-                span,
-                ..
-            } => {
-                let caller = parsed.interner.resolve(*name).to_string();
-                let callees = collect_callees_from_stmts(body, &parsed.module, &parsed.interner);
-                let is_recursive = callees.contains(&caller);
-                nodes.push(AiCallNode {
-                    caller,
-                    callees,
-                    line: offset_line(&parsed.src, span.start as usize),
-                    is_recursive,
-                });
-                // Also emit params count for context but skip — not needed.
-                let _ = params;
-            }
-            Item::ExtensionAction {
-                name,
-                extends,
-                params,
-                body,
-                span,
-                ..
-            } => {
-                let caller = format!(
-                    "{}::{}",
-                    parsed.interner.resolve(*extends),
-                    parsed.interner.resolve(*name)
-                );
-                let callees = collect_callees_from_stmts(body, &parsed.module, &parsed.interner);
-                let is_recursive = callees.contains(&caller)
-                    || callees.contains(&parsed.interner.resolve(*name).to_string());
-                nodes.push(AiCallNode {
-                    caller,
-                    callees,
-                    line: offset_line(&parsed.src, span.start as usize),
-                    is_recursive,
-                });
-                let _ = params;
-            }
-            Item::ObjectDecl { methods, .. } => {
-                for &mid in methods {
-                    match parsed.module.arena.get_item(mid) {
-                        Item::ActionDecl {
-                            name,
-                            params,
-                            body,
-                            span,
-                            ..
-                        } => {
-                            let caller = parsed.interner.resolve(*name).to_string();
-                            let callees =
-                                collect_callees_from_stmts(body, &parsed.module, &parsed.interner);
-                            let is_recursive = callees.contains(&caller);
-                            nodes.push(AiCallNode {
-                                caller,
-                                callees,
-                                line: offset_line(&parsed.src, span.start as usize),
-                                is_recursive,
-                            });
-                            let _ = params;
+    CallGraphBuilder::new(parsed).build()
+}
+
+struct CallGraphBuilder<'a> {
+    parsed: &'a ParsedFile,
+    extension_actions: HashSet<(fidan_lexer::Symbol, fidan_lexer::Symbol)>,
+}
+
+impl<'a> CallGraphBuilder<'a> {
+    fn new(parsed: &'a ParsedFile) -> Self {
+        let mut extension_actions = HashSet::new();
+        for &iid in &parsed.module.items {
+            match parsed.module.arena.get_item(iid) {
+                Item::ExtensionAction { name, extends, .. } => {
+                    extension_actions.insert((*extends, *name));
+                }
+                Item::ObjectDecl { methods, .. } => {
+                    for &mid in methods {
+                        if let Item::ExtensionAction { name, extends, .. } =
+                            parsed.module.arena.get_item(mid)
+                        {
+                            extension_actions.insert((*extends, *name));
                         }
-                        Item::ExtensionAction {
-                            name,
-                            extends,
-                            params,
-                            body,
-                            span,
-                            ..
-                        } => {
-                            let caller = format!(
-                                "{}::{}",
-                                parsed.interner.resolve(*extends),
-                                parsed.interner.resolve(*name)
-                            );
-                            let callees =
-                                collect_callees_from_stmts(body, &parsed.module, &parsed.interner);
-                            let is_recursive = callees.contains(&caller)
-                                || callees.contains(&parsed.interner.resolve(*name).to_string());
-                            nodes.push(AiCallNode {
-                                caller,
-                                callees,
-                                line: offset_line(&parsed.src, span.start as usize),
-                                is_recursive,
-                            });
-                            let _ = params;
-                        }
-                        _ => {}
                     }
                 }
+                _ => {}
+            }
+        }
+        Self {
+            parsed,
+            extension_actions,
+        }
+    }
+
+    fn build(self) -> Vec<AiCallNode> {
+        let mut nodes = Vec::new();
+        for &iid in &self.parsed.module.items {
+            match self.parsed.module.arena.get_item(iid) {
+                Item::ActionDecl {
+                    name, body, span, ..
+                } => {
+                    let caller = self.resolve(*name).to_string();
+                    nodes.push(self.build_node(caller, body, *span));
+                }
+                Item::ExtensionAction {
+                    name,
+                    extends,
+                    body,
+                    span,
+                    ..
+                } => {
+                    let caller = self.qualified_method_name(*extends, *name);
+                    nodes.push(self.build_node(caller, body, *span));
+                }
+                Item::ObjectDecl {
+                    name: obj_name,
+                    methods,
+                    ..
+                } => {
+                    for &mid in methods {
+                        match self.parsed.module.arena.get_item(mid) {
+                            Item::ActionDecl {
+                                name, body, span, ..
+                            } => {
+                                let caller = self.qualified_method_name(*obj_name, *name);
+                                nodes.push(self.build_node(caller, body, *span));
+                            }
+                            Item::ExtensionAction {
+                                name,
+                                extends,
+                                body,
+                                span,
+                                ..
+                            } => {
+                                let caller = self.qualified_method_name(*extends, *name);
+                                nodes.push(self.build_node(caller, body, *span));
+                            }
+                            _ => {}
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+        nodes
+    }
+
+    fn build_node(
+        &self,
+        caller: String,
+        body: &[fidan_ast::StmtId],
+        span: fidan_source::Span,
+    ) -> AiCallNode {
+        let mut seen = BTreeSet::new();
+        self.collect_callees_into(body, &mut seen);
+        let is_recursive = seen.contains(&caller);
+        AiCallNode {
+            caller,
+            callees: seen.into_iter().collect(),
+            line: offset_line(&self.parsed.src, span.start as usize),
+            is_recursive,
+        }
+    }
+
+    fn resolve(&self, sym: fidan_lexer::Symbol) -> Arc<str> {
+        self.parsed.interner.resolve(sym)
+    }
+
+    fn qualified_method_name(
+        &self,
+        owner: fidan_lexer::Symbol,
+        method: fidan_lexer::Symbol,
+    ) -> String {
+        format!("{}::{}", self.resolve(owner), self.resolve(method))
+    }
+
+    fn collect_callees_into(&self, stmts: &[fidan_ast::StmtId], seen: &mut BTreeSet<String>) {
+        let mut queue = VecDeque::from(stmts.to_vec());
+        while let Some(sid) = queue.pop_front() {
+            let stmt = self.parsed.module.arena.get_stmt(sid);
+            match stmt {
+                Stmt::Expr { expr, .. }
+                | Stmt::Return {
+                    value: Some(expr), ..
+                } => {
+                    self.collect_callees_from_expr(*expr, seen);
+                }
+                Stmt::Assign { value, .. } => {
+                    self.collect_callees_from_expr(*value, seen);
+                }
+                Stmt::VarDecl {
+                    init: Some(init), ..
+                } => {
+                    self.collect_callees_from_expr(*init, seen);
+                }
+                _ => {}
+            }
+            queue.extend(child_stmt_ids(stmt));
+        }
+    }
+
+    fn collect_callees_from_expr(&self, eid: ExprId, seen: &mut BTreeSet<String>) {
+        match self.parsed.module.arena.get_expr(eid) {
+            Expr::Call { callee, args, .. } => {
+                seen.insert(self.resolve_call_target(*callee));
+                for arg in args {
+                    self.collect_callees_from_expr(arg.value, seen);
+                }
+                self.collect_callees_from_expr(*callee, seen);
+            }
+            Expr::Field { object, .. } => self.collect_callees_from_expr(*object, seen),
+            Expr::Index { object, index, .. } => {
+                self.collect_callees_from_expr(*object, seen);
+                self.collect_callees_from_expr(*index, seen);
+            }
+            Expr::Binary { lhs, rhs, .. } | Expr::NullCoalesce { lhs, rhs, .. } => {
+                self.collect_callees_from_expr(*lhs, seen);
+                self.collect_callees_from_expr(*rhs, seen);
+            }
+            Expr::Unary { operand, .. } => {
+                self.collect_callees_from_expr(*operand, seen);
+            }
+            Expr::List { elements, .. } | Expr::Tuple { elements, .. } => {
+                for &el in elements {
+                    self.collect_callees_from_expr(el, seen);
+                }
+            }
+            Expr::Assign { value, .. } | Expr::CompoundAssign { value, .. } => {
+                self.collect_callees_from_expr(*value, seen);
+            }
+            Expr::Ternary {
+                condition,
+                then_val,
+                else_val,
+                ..
+            } => {
+                self.collect_callees_from_expr(*condition, seen);
+                self.collect_callees_from_expr(*then_val, seen);
+                self.collect_callees_from_expr(*else_val, seen);
+            }
+            Expr::StringInterp { parts, .. } => {
+                for part in parts {
+                    if let fidan_ast::InterpPart::Expr(eid) = part {
+                        self.collect_callees_from_expr(*eid, seen);
+                    }
+                }
+            }
+            Expr::Spawn { expr, .. } | Expr::Await { expr, .. } => {
+                self.collect_callees_from_expr(*expr, seen);
+            }
+            Expr::Dict { entries, .. } => {
+                for (key, value) in entries {
+                    self.collect_callees_from_expr(*key, seen);
+                    self.collect_callees_from_expr(*value, seen);
+                }
+            }
+            Expr::Slice {
+                target,
+                start,
+                end,
+                step,
+                ..
+            } => {
+                self.collect_callees_from_expr(*target, seen);
+                if let Some(s) = start {
+                    self.collect_callees_from_expr(*s, seen);
+                }
+                if let Some(e) = end {
+                    self.collect_callees_from_expr(*e, seen);
+                }
+                if let Some(st) = step {
+                    self.collect_callees_from_expr(*st, seen);
+                }
+            }
+            Expr::ListComp {
+                element,
+                iterable,
+                filter,
+                ..
+            } => {
+                self.collect_callees_from_expr(*element, seen);
+                self.collect_callees_from_expr(*iterable, seen);
+                if let Some(f) = filter {
+                    self.collect_callees_from_expr(*f, seen);
+                }
+            }
+            Expr::DictComp {
+                key,
+                value,
+                iterable,
+                filter,
+                ..
+            } => {
+                self.collect_callees_from_expr(*key, seen);
+                self.collect_callees_from_expr(*value, seen);
+                self.collect_callees_from_expr(*iterable, seen);
+                if let Some(f) = filter {
+                    self.collect_callees_from_expr(*f, seen);
+                }
+            }
+            Expr::Lambda { body, .. } => {
+                self.collect_callees_into(body, seen);
             }
             _ => {}
         }
     }
-    nodes
-}
 
-/// Recursively collect all call target names from a list of statement ids.
-fn collect_callees_from_stmts(
-    stmts: &[fidan_ast::StmtId],
-    module: &fidan_ast::Module,
-    interner: &SymbolInterner,
-) -> Vec<String> {
-    let mut seen = BTreeSet::new();
-    let mut queue = VecDeque::from(stmts.to_vec());
-    while let Some(sid) = queue.pop_front() {
-        let stmt = module.arena.get_stmt(sid);
-        collect_callees_from_stmts_inner(stmt, module, interner, &mut seen, &mut queue);
+    fn resolve_call_target(&self, callee: ExprId) -> String {
+        match self.parsed.module.arena.get_expr(callee) {
+            Expr::Ident { name, .. } => self.resolve(*name).to_string(),
+            Expr::Field { object, field, .. } => self.resolve_field_call_target(*object, *field),
+            Expr::Parent { .. } => "parent".to_string(),
+            _ => "(callable)".to_string(),
+        }
     }
-    seen.into_iter().collect()
-}
 
-fn collect_callees_from_stmts_inner(
-    stmt: &Stmt,
-    module: &fidan_ast::Module,
-    interner: &SymbolInterner,
-    seen: &mut BTreeSet<String>,
-    queue: &mut VecDeque<fidan_ast::StmtId>,
-) {
-    match stmt {
-        Stmt::Expr { expr, .. }
-        | Stmt::Return {
-            value: Some(expr), ..
-        } => {
-            collect_callees_from_expr(*expr, module, interner, seen);
-        }
-        Stmt::Assign { value, .. } => {
-            collect_callees_from_expr(*value, module, interner, seen);
-        }
-        Stmt::VarDecl {
-            init: Some(init), ..
-        } => {
-            collect_callees_from_expr(*init, module, interner, seen);
-        }
-        _ => {}
-    }
-    queue.extend(child_stmt_ids(stmt));
-}
-
-fn collect_callees_from_expr(
-    eid: ExprId,
-    module: &fidan_ast::Module,
-    interner: &SymbolInterner,
-    seen: &mut BTreeSet<String>,
-) {
-    match module.arena.get_expr(eid) {
-        Expr::Call { callee, args, .. } => {
-            seen.insert(raw_callee_name(*callee, module, interner));
-            for arg in args {
-                collect_callees_from_expr(arg.value, module, interner, seen);
-            }
-            collect_callees_from_expr(*callee, module, interner, seen);
-        }
-        Expr::Field { object, .. } => collect_callees_from_expr(*object, module, interner, seen),
-        Expr::Index { object, index, .. } => {
-            collect_callees_from_expr(*object, module, interner, seen);
-            collect_callees_from_expr(*index, module, interner, seen);
-        }
-        Expr::Binary { lhs, rhs, .. } => {
-            collect_callees_from_expr(*lhs, module, interner, seen);
-            collect_callees_from_expr(*rhs, module, interner, seen);
-        }
-        Expr::Unary { operand, .. } => {
-            collect_callees_from_expr(*operand, module, interner, seen);
-        }
-        Expr::NullCoalesce { lhs, rhs, .. } => {
-            collect_callees_from_expr(*lhs, module, interner, seen);
-            collect_callees_from_expr(*rhs, module, interner, seen);
-        }
-        Expr::List { elements, .. } | Expr::Tuple { elements, .. } => {
-            for &el in elements {
-                collect_callees_from_expr(el, module, interner, seen);
-            }
-        }
-        Expr::Assign { value, .. } | Expr::CompoundAssign { value, .. } => {
-            collect_callees_from_expr(*value, module, interner, seen);
-        }
-        Expr::Ternary {
-            condition,
-            then_val,
-            else_val,
-            ..
-        } => {
-            collect_callees_from_expr(*condition, module, interner, seen);
-            collect_callees_from_expr(*then_val, module, interner, seen);
-            collect_callees_from_expr(*else_val, module, interner, seen);
-        }
-        Expr::StringInterp { parts, .. } => {
-            for part in parts {
-                if let fidan_ast::InterpPart::Expr(eid) = part {
-                    collect_callees_from_expr(*eid, module, interner, seen);
+    fn resolve_field_call_target(&self, object: ExprId, field: fidan_lexer::Symbol) -> String {
+        match self.parsed.typed.expr_types.get(&object) {
+            Some(fidan_typeck::FidanType::Object(recv_sym)) => {
+                if !self.has_object_field(*recv_sym, field)
+                    && let Some(owner) = self.resolve_method_owner(*recv_sym, field)
+                {
+                    return self.qualified_method_name(owner, field);
                 }
             }
+            Some(fidan_typeck::FidanType::ClassType(cls_sym))
+                if self.resolve(field).as_ref() == "new"
+                    && self
+                        .parsed
+                        .typed
+                        .objects
+                        .get(cls_sym)
+                        .is_some_and(|info| info.methods.contains_key(&field)) =>
+            {
+                return self.qualified_method_name(*cls_sym, field);
+            }
+            _ => {}
         }
-        Expr::Spawn { expr, .. } | Expr::Await { expr, .. } => {
-            collect_callees_from_expr(*expr, module, interner, seen);
+        self.resolve(field).to_string()
+    }
+
+    fn has_object_field(&self, recv: fidan_lexer::Symbol, field: fidan_lexer::Symbol) -> bool {
+        let mut visited = Vec::new();
+        let mut cur = recv;
+        while !visited.contains(&cur) {
+            visited.push(cur);
+            let Some(info) = self.parsed.typed.objects.get(&cur) else {
+                return false;
+            };
+            if info.fields.contains_key(&field) {
+                return true;
+            }
+            let Some(parent) = info.parent else {
+                return false;
+            };
+            cur = parent;
         }
-        Expr::Dict { entries, .. } => {
-            for (key, value) in entries {
-                collect_callees_from_expr(*key, module, interner, seen);
-                collect_callees_from_expr(*value, module, interner, seen);
+        false
+    }
+
+    fn resolve_method_owner(
+        &self,
+        recv: fidan_lexer::Symbol,
+        method: fidan_lexer::Symbol,
+    ) -> Option<fidan_lexer::Symbol> {
+        let mut visited = Vec::new();
+        let mut cur = recv;
+        while !visited.contains(&cur) {
+            visited.push(cur);
+            if let Some(info) = self.parsed.typed.objects.get(&cur) {
+                if info.methods.contains_key(&method)
+                    || self.extension_actions.contains(&(cur, method))
+                {
+                    return Some(cur);
+                }
+                cur = info.parent?;
+            } else if self.extension_actions.contains(&(cur, method)) {
+                return Some(cur);
+            } else {
+                return None;
             }
         }
-        Expr::Slice {
-            target,
-            start,
-            end,
-            step,
-            ..
-        } => {
-            collect_callees_from_expr(*target, module, interner, seen);
-            if let Some(s) = start {
-                collect_callees_from_expr(*s, module, interner, seen);
-            }
-            if let Some(e) = end {
-                collect_callees_from_expr(*e, module, interner, seen);
-            }
-            if let Some(st) = step {
-                collect_callees_from_expr(*st, module, interner, seen);
-            }
-        }
-        Expr::ListComp {
-            element,
-            iterable,
-            filter,
-            ..
-        } => {
-            collect_callees_from_expr(*element, module, interner, seen);
-            collect_callees_from_expr(*iterable, module, interner, seen);
-            if let Some(f) = filter {
-                collect_callees_from_expr(*f, module, interner, seen);
-            }
-        }
-        Expr::DictComp {
-            key,
-            value,
-            iterable,
-            filter,
-            ..
-        } => {
-            collect_callees_from_expr(*key, module, interner, seen);
-            collect_callees_from_expr(*value, module, interner, seen);
-            collect_callees_from_expr(*iterable, module, interner, seen);
-            if let Some(f) = filter {
-                collect_callees_from_expr(*f, module, interner, seen);
-            }
-        }
-        Expr::Lambda { body, .. } => {
-            seen.extend(collect_callees_from_stmts(body, module, interner));
-        }
-        _ => {}
+        None
     }
 }
 
@@ -1414,22 +1484,6 @@ fn summarize_call_target(
         Expr::Field { field, .. } => format!("method `{}`", interner.resolve(*field)),
         Expr::Parent { .. } => "the parent constructor".to_string(),
         _ => "another callable expression".to_string(),
-    }
-}
-
-/// Return just the raw name of the call target (no formatting), used by the
-/// call-graph builder so that recursion checks (`callees.contains(&caller)`)
-/// work correctly with plain string equality.
-fn raw_callee_name(
-    callee: fidan_ast::ExprId,
-    module: &fidan_ast::Module,
-    interner: &SymbolInterner,
-) -> String {
-    match module.arena.get_expr(callee) {
-        Expr::Ident { name, .. } => interner.resolve(*name).to_string(),
-        Expr::Field { field, .. } => interner.resolve(*field).to_string(),
-        Expr::Parent { .. } => "parent".to_string(),
-        _ => "(callable)".to_string(),
     }
 }
 
@@ -2399,6 +2453,194 @@ enum Status {
         assert!(
             recurse_node.unwrap().is_recursive,
             "recurse should be marked is_recursive"
+        );
+    }
+
+    #[test]
+    fn call_graph_qualifies_object_methods_and_constructors() {
+        let path = write_temp(SAMPLE);
+        let graph = analyze_call_graph(&path).unwrap().nodes;
+
+        assert!(
+            graph.iter().any(|n| n.caller == "Counter::new"),
+            "constructor should be qualified as Counter::new; got: {graph:?}"
+        );
+        assert!(
+            graph.iter().any(|n| n.caller == "Counter::increment"),
+            "object method should be qualified as Counter::increment; got: {graph:?}"
+        );
+        assert!(
+            graph.iter().any(|n| n.caller == "add")
+                && graph.iter().any(|n| n.caller == "double")
+                && graph.iter().any(|n| n.caller == "recurse"),
+            "top-level actions should stay unqualified; got: {graph:?}"
+        );
+    }
+
+    #[test]
+    fn call_graph_distinguishes_same_named_methods_and_top_level_action() {
+        let src = r#"
+action run returns integer {
+    return 0
+}
+
+object First {
+    new {
+    }
+
+    action run returns integer {
+        return run()
+    }
+}
+
+object Second {
+    new {
+    }
+
+    action run returns integer {
+        var first = First.new()
+        return first.run()
+    }
+}
+"#;
+        let path = write_temp(src);
+        let graph = analyze_call_graph(&path).unwrap().nodes;
+
+        let top_run = graph.iter().find(|n| n.caller == "run").unwrap();
+        assert!(top_run.callees.is_empty());
+        assert!(!top_run.is_recursive);
+
+        let first_run = graph.iter().find(|n| n.caller == "First::run").unwrap();
+        assert_eq!(first_run.callees, vec!["run"]);
+        assert!(
+            !first_run.is_recursive,
+            "calling top-level run() from First::run is not direct recursion"
+        );
+
+        let second_run = graph.iter().find(|n| n.caller == "Second::run").unwrap();
+        assert_eq!(second_run.callees, vec!["First::new", "First::run"]);
+        assert!(
+            !second_run.is_recursive,
+            "calling First::run from Second::run is not direct recursion"
+        );
+
+        assert!(graph.iter().any(|n| n.caller == "First::new"));
+        assert!(graph.iter().any(|n| n.caller == "Second::new"));
+    }
+
+    #[test]
+    fn call_graph_reconciles_extension_actions_and_direct_recursion() {
+        let src = r#"
+object First {
+    action countdown with (certain n oftype integer) returns integer {
+        if n == 0 {
+            return 0
+        }
+        return this.countdown(n - 1)
+    }
+}
+
+object Second {
+    action ping returns integer {
+        return 2
+    }
+}
+
+action loop_back extends First with (certain n oftype integer) returns integer {
+    if n == 0 {
+        return this.countdown(0)
+    }
+    return this.loop_back(n - 1)
+}
+
+action ping extends First with (certain other oftype Second) returns integer {
+    return other.ping()
+}
+"#;
+        let path = write_temp(src);
+        let graph = analyze_call_graph(&path).unwrap().nodes;
+
+        let countdown = graph
+            .iter()
+            .find(|n| n.caller == "First::countdown")
+            .unwrap();
+        assert_eq!(countdown.callees, vec!["First::countdown"]);
+        assert!(countdown.is_recursive);
+
+        let loop_back = graph
+            .iter()
+            .find(|n| n.caller == "First::loop_back")
+            .unwrap();
+        assert_eq!(
+            loop_back.callees,
+            vec!["First::countdown", "First::loop_back"]
+        );
+        assert!(loop_back.is_recursive);
+
+        let first_ping = graph.iter().find(|n| n.caller == "First::ping").unwrap();
+        assert_eq!(first_ping.callees, vec!["Second::ping"]);
+        assert!(
+            !first_ping.is_recursive,
+            "extension action calling another object's same-named method is not recursive"
+        );
+    }
+
+    #[test]
+    fn call_graph_resolves_inherited_methods_and_parent_calls() {
+        let src = r#"
+object Animal {
+    action speak returns string {
+        return "..."
+    }
+}
+
+object Cat extends Animal {
+    action meow returns string {
+        return this.speak()
+    }
+}
+
+object Dog extends Animal {
+    action speak returns string {
+        return parent.speak()
+    }
+}
+"#;
+        let path = write_temp(src);
+        let graph = analyze_call_graph(&path).unwrap().nodes;
+
+        let cat_meow = graph.iter().find(|n| n.caller == "Cat::meow").unwrap();
+        assert_eq!(cat_meow.callees, vec!["Animal::speak"]);
+        assert!(!cat_meow.is_recursive);
+
+        let dog_speak = graph.iter().find(|n| n.caller == "Dog::speak").unwrap();
+        assert_eq!(dog_speak.callees, vec!["Animal::speak"]);
+        assert!(
+            !dog_speak.is_recursive,
+            "calling parent.speak() from Dog::speak targets Animal::speak, not Dog::speak"
+        );
+    }
+
+    #[test]
+    fn call_graph_leaves_dynamic_and_field_calls_unqualified() {
+        let src = r#"
+object Runner {
+    var hook oftype dynamic = nothing
+
+    action run with (certain other oftype dynamic) {
+        this.hook()
+        other.run()
+    }
+}
+"#;
+        let path = write_temp(src);
+        let graph = analyze_call_graph(&path).unwrap().nodes;
+
+        let runner_run = graph.iter().find(|n| n.caller == "Runner::run").unwrap();
+        assert_eq!(runner_run.callees, vec!["hook", "run"]);
+        assert!(
+            !runner_run.is_recursive,
+            "dynamic call other.run() must not be guessed as Runner::run"
         );
     }
 

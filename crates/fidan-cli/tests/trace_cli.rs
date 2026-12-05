@@ -1755,6 +1755,60 @@ main()
 }
 
 #[test]
+fn internal_ai_analysis_call_graph_qualifies_object_methods() {
+    let file = make_temp_program(
+        "ai_analysis_call_graph_qualified",
+        r#"object First {
+    action run returns integer { return 1 }
+}
+
+object Second {
+    action run returns integer { return 2 }
+}
+"#,
+    );
+    let request = AiAnalysisRequest {
+        protocol_version: AI_ANALYSIS_PROTOCOL_VERSION,
+        command: AiAnalysisCommand::CallGraph { file: file.clone() },
+    };
+
+    let mut child = Command::new(env!("CARGO_BIN_EXE_fidan"))
+        .arg("__ai-analysis")
+        .current_dir(workspace_root())
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("spawn fidan __ai-analysis");
+    child
+        .stdin
+        .as_mut()
+        .expect("analysis stdin")
+        .write_all(&serde_json::to_vec(&request).expect("serialize request"))
+        .expect("write analysis request");
+    let output = child.wait_with_output().expect("wait for analysis output");
+
+    std::fs::remove_file(&file).ok();
+
+    assert!(
+        output.status.success(),
+        "expected internal ai-analysis call-graph request to succeed:\nstdout:\n{}\nstderr:\n{}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+
+    let response: AiAnalysisResponse =
+        serde_json::from_slice(&output.stdout).expect("parse analysis response");
+    assert!(response.success, "expected success response: {response:?}");
+    let graph = match response.result.expect("analysis result") {
+        fidan_driver::AiAnalysisResult::CallGraph(graph) => graph,
+        other => panic!("unexpected result kind: {other:?}"),
+    };
+    let callers: Vec<&str> = graph.nodes.iter().map(|n| n.caller.as_str()).collect();
+    assert_eq!(callers, vec!["First::run", "Second::run"]);
+}
+
+#[test]
 fn explain_ai_uses_installed_toolchain_and_renders_structured_output() {
     let home = make_temp_dir("ai_toolchain_home");
     let helper_src = make_temp_dir("ai_toolchain_helper");
