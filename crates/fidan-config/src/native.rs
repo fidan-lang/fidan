@@ -45,11 +45,19 @@ pub fn runtime_directory(executable: &Path) -> PathBuf {
     let profile = if directory.file_name().is_some_and(|name| name == "deps") {
         directory.parent()
     } else if directory.file_name().is_some_and(|name| name == "out") {
-        // Cargo 1.100 places integration binaries in <profile>/build/<crate-hash>/out.
+        // Cargo uses build/<crate-hash>/out and build/<crate>/<hash>/out layouts.
         directory
             .parent()
             .and_then(Path::parent)
-            .filter(|build| build.file_name().is_some_and(|name| name == "build"))
+            .and_then(|candidate| {
+                if candidate.file_name().is_some_and(|name| name == "build") {
+                    Some(candidate)
+                } else {
+                    candidate
+                        .parent()
+                        .filter(|build| build.file_name().is_some_and(|name| name == "build"))
+                }
+            })
             .and_then(Path::parent)
     } else {
         None
@@ -87,6 +95,7 @@ mod tests {
             "fidan",
             "deps/test-binary",
             "build/test-hash/out/test-binary",
+            "build/fidan-driver/test-hash/out/test-binary",
         ] {
             assert_eq!(runtime_directory(&profile.join(binary)), profile);
         }
