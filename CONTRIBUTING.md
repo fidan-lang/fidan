@@ -218,7 +218,7 @@ This may include:
 
 ## Contributor License Agreement (CLA)
 
-Before a pull request can be merged, contributors must sign the **Fidan Contributor License Agreement (CLA)**.
+Before a pull request can be merged, contributors must sign the [**Fidan Contributor License Agreement (CLA)**](https://cla-assistant.io/fidan-lang/fidan).
 
 The CLA ensures that contributions can legally be included in the Fidan project and distributed under the project’s license.
 
