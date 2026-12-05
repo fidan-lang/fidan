@@ -4545,7 +4545,7 @@ fn link(
     fidan_diagnostics::tracing::debug!(linker = %linker, "native linker selected");
     let runtime_dir = std::env::current_exe()
         .ok()
-        .and_then(|p| p.parent().map(|d| d.to_owned()))
+        .map(|path| fidan_config::native::runtime_directory(&path, link_dynamic))
         .unwrap_or_else(|| PathBuf::from("."));
 
     let mut cmd = std::process::Command::new(&linker);
@@ -4595,17 +4595,7 @@ fn link(
             append_windows_link_input(&mut cmd, input);
         }
         // Always-needed Windows system libs for a Rust staticlib.
-        cmd.args([
-            "kernel32.lib",
-            "ucrt.lib",
-            "msvcrt.lib",
-            "vcruntime.lib",
-            "ws2_32.lib",
-            "userenv.lib",
-            "ntdll.lib",
-            "bcrypt.lib",
-            "advapi32.lib",
-        ]);
+        cmd.args(fidan_config::native::WINDOWS_RUNTIME_SYSTEM_LIBS);
     } else {
         // GNU driver on any platform — covers Linux, macOS, and Windows MinGW.
         cmd.arg("-o").arg(output_path);
