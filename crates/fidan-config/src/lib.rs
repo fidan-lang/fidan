@@ -1,5 +1,6 @@
 //! `fidan-config` — shared language/runtime configuration constants.
 
+pub mod native;
 pub mod stdlib;
 
 /// Pseudo-module used by MIR/lowerings for top-level builtins like `print`

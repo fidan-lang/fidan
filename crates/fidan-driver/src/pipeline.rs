@@ -158,7 +158,7 @@ fn stage_windows_runtime_dependencies(
         if opts.link_dynamic {
             let runtime_dir = std::env::current_exe()
                 .ok()
-                .and_then(|path| path.parent().map(Path::to_path_buf))
+                .map(|path| fidan_config::native::runtime_directory(&path))
                 .context("failed to resolve the running Fidan installation directory")?;
             let runtime_dll = runtime_dir.join("fidan_runtime.dll");
             if runtime_dll.is_file() {

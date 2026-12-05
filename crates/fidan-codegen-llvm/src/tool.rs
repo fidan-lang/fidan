@@ -57,17 +57,7 @@ fn link_windows(
     for input in extern_link_inputs {
         append_windows_link_input(&mut cmd, input);
     }
-    cmd.args([
-        "kernel32.lib",
-        "ucrt.lib",
-        "msvcrt.lib",
-        "vcruntime.lib",
-        "ws2_32.lib",
-        "userenv.lib",
-        "ntdll.lib",
-        "bcrypt.lib",
-        "advapi32.lib",
-    ]);
+    cmd.args(fidan_config::native::WINDOWS_RUNTIME_SYSTEM_LIBS);
 
     let output = cmd
         .output()
