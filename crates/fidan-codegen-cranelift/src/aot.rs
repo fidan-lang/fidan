@@ -4545,7 +4545,7 @@ fn link(
     fidan_diagnostics::tracing::debug!(linker = %linker, "native linker selected");
     let runtime_dir = std::env::current_exe()
         .ok()
-        .map(|path| fidan_config::native::runtime_directory(&path))
+        .map(|path| fidan_config::native::runtime_directory(&path, link_dynamic))
         .unwrap_or_else(|| PathBuf::from("."));
 
     let mut cmd = std::process::Command::new(&linker);

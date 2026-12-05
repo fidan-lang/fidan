@@ -116,7 +116,7 @@ pub fn invoke_llvm_helper(
 
     let runtime_dir = std::env::current_exe()
         .ok()
-        .map(|path| fidan_config::native::runtime_directory(&path))
+        .map(|path| fidan_config::native::runtime_directory(&path, opts.link_dynamic))
         .context("failed to resolve the running Fidan installation directory")?;
 
     let request = LlvmCompileRequest {
