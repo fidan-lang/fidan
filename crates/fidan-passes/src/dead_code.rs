@@ -21,11 +21,7 @@ impl crate::Pass for DeadCodeElimination {
                     match instr {
                         // Remove pure assignments whose result is never read.
                         Instr::Assign { dest, rhs, .. } => {
-                            if use_count.get(dest).copied().unwrap_or(0) == 0 && is_pure_rvalue(rhs)
-                            {
-                                return false;
-                            }
-                            true
+                            !(use_count.get(dest).copied().unwrap_or(0) == 0 && is_pure_rvalue(rhs))
                         }
                         // Always strip no-ops.
                         Instr::Nop => false,

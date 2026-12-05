@@ -17,6 +17,7 @@ llvm-toolchain-23 = [
 ]
 
 [dependencies]
+fidan-config = { workspace = true }
 fidan-diagnostics = { workspace = true }
 anyhow = { workspace = true }
 fidan-lexer = { workspace = true }

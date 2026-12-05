@@ -618,6 +618,7 @@ struct AotTestSettings {
     lto: LtoMode,
     strip: StripMode,
     target_cpu: Option<String>,
+    link_dynamic: bool,
 }
 
 impl Default for AotTestSettings {
@@ -629,12 +630,45 @@ impl Default for AotTestSettings {
             lto: LtoMode::Off,
             strip: StripMode::Off,
             target_cpu: None,
+            link_dynamic: false,
         }
     }
 }
 
 fn compile_program(source: &str, backend: Backend, output_path: &Path) {
     compile_program_with_settings(source, backend, output_path, &AotTestSettings::default());
+}
+
+#[test]
+fn dynamic_runtime_linking_and_staging_across_aot_backends() {
+    let mut backends = vec![Backend::Cranelift];
+    if llvm_available() {
+        backends.push(Backend::Llvm);
+    }
+    for backend in backends {
+        let directory = temp_dir("fidan_dynamic_runtime");
+        let binary = directory.join(if cfg!(windows) {
+            "dynamic.exe"
+        } else {
+            "dynamic"
+        });
+        compile_program_with_settings(
+            "print(\"dynamic-runtime-ok\")\n",
+            backend,
+            &binary,
+            &AotTestSettings {
+                link_dynamic: true,
+                ..Default::default()
+            },
+        );
+        #[cfg(windows)]
+        assert!(
+            directory.join("fidan_runtime.dll").is_file(),
+            "stage the DLL beside the executable"
+        );
+        run_compiled_binary_clean(&binary, "dynamic-runtime-ok");
+        remove_native_fixtures(&directory);
+    }
 }
 
 fn compile_program_with_settings(
@@ -670,7 +704,7 @@ fn compile_program_with_settings(
         sandbox: None,
         opt_level: settings.opt_level,
         extra_lib_dirs: vec![],
-        link_dynamic: false,
+        link_dynamic: settings.link_dynamic,
         lto: settings.lto,
         strip: settings.strip,
         backend,
@@ -712,7 +746,7 @@ fn expect_compile_program_error(
         sandbox: None,
         opt_level: settings.opt_level,
         extra_lib_dirs: vec![],
-        link_dynamic: false,
+        link_dynamic: settings.link_dynamic,
         lto: settings.lto,
         strip: settings.strip,
         backend,
