@@ -3570,6 +3570,45 @@ fn format_refuses_empty_interpolation_without_changing_bytes() {
 }
 
 #[test]
+fn format_in_place_preserves_interpolation_comments_and_is_idempotent() {
+    for source in [
+        r##"var text = "tag: {"fidan\"nested" #/ keep /#}""##,
+        r##"var text = "tag: {"#fidan"}" # keep"##,
+        r##"var text = "tag: {r"#/fidan"}" # keep"##,
+    ] {
+        let original = format!("{source}\nprint(text)\n");
+        let file = make_temp_program("format_interp_comments", &original);
+        let invoke = |arguments: &[&str]| {
+            Command::new(env!("CARGO_BIN_EXE_fidan"))
+                .args(arguments)
+                .arg(&file)
+                .output()
+                .unwrap()
+        };
+        let before = invoke(&["run"]);
+        assert!(before.status.success(), "{before:?}");
+        let stdout = invoke(&["format"]);
+        assert!(stdout.status.success(), "{stdout:?}");
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), original);
+        let first = invoke(&["format", "--in-place"]);
+        assert!(first.status.success(), "{first:?}");
+        let formatted = std::fs::read(&file).unwrap();
+        assert_eq!(formatted, stdout.stdout);
+        assert_eq!(
+            String::from_utf8_lossy(&formatted).matches("keep").count(),
+            1
+        );
+        assert!(invoke(&["format", "--check"]).status.success());
+        assert!(invoke(&["format", "--in-place"]).status.success());
+        assert_eq!(std::fs::read(&file).unwrap(), formatted);
+        let after = invoke(&["run"]);
+        assert!(after.status.success(), "{after:?}");
+        assert_eq!(after.stdout, before.stdout);
+        std::fs::remove_file(file).unwrap();
+    }
+}
+
+#[test]
 fn exec_preserves_program_verbosity_arguments() {
     let home = make_temp_dir("exec_verbosity_home");
     let helper_src = make_temp_dir("exec_verbosity_helper");

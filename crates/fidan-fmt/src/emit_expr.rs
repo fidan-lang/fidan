@@ -228,8 +228,10 @@ fn emit_expr_prec_mode(p: &mut Printer<'_>, id: ExprId, min_prec: u8, mode: Layo
         }
 
         // ── String interpolation ───────────────────────────────────────────
-        Expr::StringInterp { parts, .. } => {
-            let rendered = if should_preserve_multiline_interp(p, &parts) {
+        Expr::StringInterp { parts, span } => {
+            let rendered = if let Some(original) = p.take_commented_literal(span) {
+                original
+            } else if should_preserve_multiline_interp(p, &parts) {
                 render_string_interp(p, &parts, true)
             } else {
                 render_string_interp(p, &parts, false)

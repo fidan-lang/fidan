@@ -1,3 +1,4 @@
+use fidan_lexer::{Token, TokenKind};
 use fidan_source::SourceFile;
 
 #[derive(Debug, Clone)]
@@ -7,80 +8,42 @@ pub struct FmtComment {
     pub inline: bool,
 }
 
-pub fn collect_comments(file: &SourceFile) -> Vec<FmtComment> {
+pub fn collect_comments(file: &SourceFile, tokens: &[Token]) -> Vec<FmtComment> {
     let src = file.src.as_ref();
+    let mut strings = tokens
+        .iter()
+        .filter(|token| {
+            matches!(
+                token.kind,
+                TokenKind::LitString(_) | TokenKind::LitRawString(_)
+            )
+        })
+        .peekable();
     let mut comments = Vec::new();
     let mut pos = 0usize;
 
     while pos < src.len() {
+        if let Some(token) = strings
+            .peek()
+            .filter(|token| token.span.start as usize == pos)
+        {
+            if matches!(token.kind, TokenKind::LitString(_)) {
+                collect_interpolation_comments(
+                    src,
+                    token.span.start as usize,
+                    token.span.end as usize,
+                    &mut comments,
+                );
+            }
+            pos = token.span.end as usize;
+            strings.next();
+            continue;
+        }
+
         let rest = &src[pos..];
-
-        if rest.starts_with("r\"") {
-            pos += 2;
-            while pos < src.len() {
-                let ch = src[pos..].chars().next().expect("char boundary");
-                pos += ch.len_utf8();
-                if ch == '"' {
-                    break;
-                }
-            }
-            continue;
-        }
-
         let ch = rest.chars().next().expect("char boundary");
-        if ch == '"' {
-            pos += 1;
-            while pos < src.len() {
-                let inner = &src[pos..];
-                let inner_ch = inner.chars().next().expect("char boundary");
-                pos += inner_ch.len_utf8();
-                match inner_ch {
-                    '\\' if pos < src.len() => {
-                        let escaped = src[pos..].chars().next().expect("char boundary");
-                        pos += escaped.len_utf8();
-                    }
-                    '"' => break,
-                    _ => {}
-                }
-            }
-            continue;
-        }
-
         if ch == '#' {
-            let start = pos;
-            let inline = has_code_before_on_line(src, start);
-            if rest.starts_with("#/") {
-                pos += 2;
-                let mut depth = 1u32;
-                while pos < src.len() && depth > 0 {
-                    let tail = &src[pos..];
-                    if tail.starts_with("#/") {
-                        depth += 1;
-                        pos += 2;
-                    } else if tail.starts_with("/#") {
-                        depth -= 1;
-                        pos += 2;
-                    } else {
-                        let nested = tail.chars().next().expect("char boundary");
-                        pos += nested.len_utf8();
-                    }
-                }
-            } else {
-                pos += 1;
-                while pos < src.len() {
-                    let inner = &src[pos..];
-                    let inner_ch = inner.chars().next().expect("char boundary");
-                    if inner_ch == '\n' {
-                        break;
-                    }
-                    pos += inner_ch.len_utf8();
-                }
-            }
-            comments.push(FmtComment {
-                start: start as u32,
-                text: src[start..pos].to_string(),
-                inline,
-            });
+            collect_comment(src, &mut pos, &mut comments);
             continue;
         }
 
@@ -88,6 +51,102 @@ pub fn collect_comments(file: &SourceFile) -> Vec<FmtComment> {
     }
 
     comments
+}
+
+fn collect_comment(src: &str, pos: &mut usize, comments: &mut Vec<FmtComment>) {
+    let start = *pos;
+    let inline = has_code_before_on_line(src, start);
+    let rest = &src[*pos..];
+    if rest.starts_with("#/") {
+        *pos += 2;
+        let mut depth = 1u32;
+        while *pos < src.len() && depth > 0 {
+            let tail = &src[*pos..];
+            if tail.starts_with("#/") {
+                depth += 1;
+                *pos += 2;
+            } else if tail.starts_with("/#") {
+                depth -= 1;
+                *pos += 2;
+            } else {
+                let nested = tail.chars().next().expect("char boundary");
+                *pos += nested.len_utf8();
+            }
+        }
+    } else {
+        *pos += 1;
+        while *pos < src.len() {
+            let inner = &src[*pos..];
+            let inner_ch = inner.chars().next().expect("char boundary");
+            if inner_ch == '\n' {
+                break;
+            }
+            *pos += inner_ch.len_utf8();
+        }
+    }
+    comments.push(FmtComment {
+        start: start as u32,
+        text: src[start..*pos].to_string(),
+        inline,
+    });
+}
+
+fn collect_interpolation_comments(
+    src: &str,
+    start: usize,
+    end: usize,
+    comments: &mut Vec<FmtComment>,
+) {
+    #[derive(Clone, Copy)]
+    enum Context {
+        String,
+        RawString,
+        Expression(usize),
+    }
+    let mut contexts = vec![Context::String];
+    let mut pos = start + 1;
+    // Lexer spans bound the outer literal; only interpolation expressions contain comments.
+    while pos < end && !contexts.is_empty() {
+        let ch = src[pos..].chars().next().expect("char boundary");
+        if matches!(contexts.last(), Some(Context::Expression(_))) && ch == '#' {
+            collect_comment(src, &mut pos, comments);
+            continue;
+        }
+        pos += ch.len_utf8();
+        match *contexts.last().expect("string context") {
+            Context::String => match ch {
+                '\\' if pos < end => pos += src[pos..].chars().next().unwrap().len_utf8(),
+                '"' => {
+                    contexts.pop();
+                }
+                '{' => contexts.push(Context::Expression(1)),
+                _ => {}
+            },
+            Context::RawString => {
+                if ch == '"' {
+                    contexts.pop();
+                }
+            }
+            Context::Expression(depth) => match ch {
+                '"' => contexts.push(Context::String),
+                'r' if src[pos..].starts_with('"')
+                    && src[..pos - 1]
+                        .chars()
+                        .next_back()
+                        .is_none_or(|c| !c.is_alphanumeric() && c != '_') =>
+                {
+                    pos += 1;
+                    contexts.push(Context::RawString);
+                }
+                '{' => *contexts.last_mut().unwrap() = Context::Expression(depth + 1),
+                '}' if depth == 1 => {
+                    contexts.pop();
+                }
+                '}' => *contexts.last_mut().unwrap() = Context::Expression(depth - 1),
+                _ => {}
+            },
+        }
+    }
 }
 
 fn has_code_before_on_line(src: &str, offset: usize) -> bool {
@@ -138,16 +197,20 @@ pub fn normalize_comment_lines(text: &str) -> Vec<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use fidan_source::{FileId, SourceFile};
+    use fidan_lexer::{Lexer, SymbolInterner};
+    use fidan_source::FileId;
+    use std::sync::Arc;
+
+    fn comments_in(src: &str) -> Vec<FmtComment> {
+        let file = SourceFile::new(FileId(0), "<comments>", src);
+        let (tokens, _) = Lexer::new(&file, Arc::new(SymbolInterner::new())).tokenise();
+        collect_comments(&file, &tokens)
+    }
 
     #[test]
     fn collects_line_and_block_comments_without_confusing_strings() {
-        let file = SourceFile::new(
-            FileId(0),
-            "<comments>",
-            "var x = \"# nope\"\n# heading\nvar y = 2 # tail\n#/ block\n  keep\n/#\n",
-        );
-        let comments = collect_comments(&file);
+        let comments =
+            comments_in("var x = \"# nope\"\n# heading\nvar y = 2 # tail\n#/ block\n  keep\n/#\n");
         assert_eq!(comments.len(), 3);
         assert_eq!(comments[0].text, "# heading");
         assert!(!comments[0].inline);
@@ -158,8 +221,7 @@ mod tests {
 
     #[test]
     fn raw_strings_do_not_start_comments() {
-        let file = SourceFile::new(FileId(0), "<raw>", "print(r\"\\n # kept raw\")\n# real\n");
-        let comments = collect_comments(&file);
+        let comments = comments_in("print(r\"\\n # kept raw\")\n# real\n");
         assert_eq!(comments.len(), 1);
         assert_eq!(comments[0].text, "# real");
     }
