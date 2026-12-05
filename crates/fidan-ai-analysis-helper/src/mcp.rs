@@ -10,8 +10,22 @@ pub fn serve() -> Result<()> {
     let mut stdout = std::io::stdout().lock();
 
     loop {
-        let Some(message) = read_message(&mut reader)? else {
+        let Some(message_result) = read_message(&mut reader)? else {
             return Ok(());
+        };
+        let message = match message_result {
+            Ok(message) => message,
+            Err(error) => {
+                write_message(
+                    &mut stdout,
+                    json!({
+                        "jsonrpc": "2.0",
+                        "id": null,
+                        "error": {"code": -32700, "message": error}
+                    }),
+                )?;
+                continue;
+            }
         };
         let Some(method) = message.get("method").and_then(Value::as_str) else {
             continue;
@@ -69,6 +83,17 @@ pub fn serve() -> Result<()> {
             }
             "tools/call" => {
                 if let Some(id) = id {
+                    if let Err(error) = validate_tool_call(&params) {
+                        write_message(
+                            &mut stdout,
+                            json!({
+                                "jsonrpc": "2.0",
+                                "id": id,
+                                "error": {"code": -32602, "message": error}
+                            }),
+                        )?;
+                        continue;
+                    }
                     let result = handle_tool_call(&params);
                     match result {
                         Ok(value) => write_message(
@@ -132,6 +157,94 @@ pub fn serve() -> Result<()> {
             }
         }
     }
+}
+
+const TOOL_NAMES: &[&str] = &[
+    "explain_target_context",
+    "get_diagnostics",
+    "module_outline",
+    "project_summary",
+    "symbol_info",
+    "get_call_chain",
+    "get_type_info",
+    "get_runtime_trace",
+    "suggest_fix",
+    "apply_fix_preview",
+];
+
+fn validate_tool_call(params: &Value) -> std::result::Result<(), String> {
+    let params = params
+        .as_object()
+        .ok_or_else(|| "`params` must be a JSON object".to_string())?;
+    let name = params
+        .get("name")
+        .and_then(Value::as_str)
+        .ok_or_else(|| "tool call requires a string `name`".to_string())?;
+    if !TOOL_NAMES.contains(&name) {
+        return Err(format!("unsupported MCP tool `{name}`"));
+    }
+
+    let empty_arguments = json!({});
+    let arguments = params.get("arguments").unwrap_or(&empty_arguments);
+    let schema = tool(name, "");
+    validate_argument_schema(&schema["inputSchema"], arguments, "arguments")
+}
+
+fn validate_argument_schema(
+    schema: &Value,
+    value: &Value,
+    path: &str,
+) -> std::result::Result<(), String> {
+    match schema.get("type").and_then(Value::as_str) {
+        Some("object") => {
+            let object = value
+                .as_object()
+                .ok_or_else(|| format!("`{path}` must be an object"))?;
+            if let Some(required) = schema.get("required").and_then(Value::as_array) {
+                for key in required {
+                    let key = key.as_str().unwrap_or_default();
+                    if !object.contains_key(key) {
+                        return Err(format!("missing required argument `{key}`"));
+                    }
+                }
+            }
+            let properties = schema.get("properties").and_then(Value::as_object);
+            if schema.get("additionalProperties").and_then(Value::as_bool) == Some(false) {
+                for key in object.keys() {
+                    if properties.is_none_or(|properties| !properties.contains_key(key)) {
+                        return Err(format!("unknown tool argument `{key}`"));
+                    }
+                }
+            }
+            if let Some(properties) = properties {
+                for (key, subschema) in properties {
+                    if let Some(child) = object.get(key) {
+                        validate_argument_schema(subschema, child, &format!("{path}.{key}"))?;
+                    }
+                }
+            }
+        }
+        Some("string") => {
+            if !value.is_string() {
+                return Err(format!("`{path}` must be a string"));
+            }
+        }
+        Some("integer") => {
+            let number = value
+                .as_u64()
+                .ok_or_else(|| format!("`{path}` must be a non-negative integer"))?;
+            if let Some(minimum) = schema.get("minimum").and_then(Value::as_u64)
+                && number < minimum
+            {
+                return Err(format!("`{path}` must be at least {minimum}"));
+            }
+            if usize::try_from(number).is_err() {
+                return Err(format!("`{path}` is too large for this platform"));
+            }
+        }
+        _ => {}
+    }
+    Ok(())
 }
 
 fn handle_tool_call(params: &Value) -> Result<Value> {
@@ -293,7 +406,7 @@ fn render_unified_diff(file: &std::path::Path, hunks: &[fidan_driver::AiFixHunk]
     out
 }
 
-fn read_message(reader: &mut impl BufRead) -> Result<Option<Value>> {
+fn read_message(reader: &mut impl BufRead) -> Result<Option<std::result::Result<Value, String>>> {
     const MAX_MCP_MESSAGE_BYTES: usize = 8 * 1024 * 1024;
     let mut line = String::new();
     loop {
@@ -311,7 +424,8 @@ fn read_message(reader: &mut impl BufRead) -> Result<Option<Value>> {
         if payload.is_empty() {
             continue;
         }
-        let value = serde_json::from_str(payload).context("invalid MCP JSON-RPC message")?;
+        let value = serde_json::from_str(payload)
+            .map_err(|error| format!("invalid JSON-RPC message: {error}"));
         return Ok(Some(value));
     }
 }

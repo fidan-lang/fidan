@@ -603,3 +603,122 @@ fn mcp_apply_fix_preview_returns_unified_diff() {
     assert!(diff.contains("-    print(completely_unknown_xyz)"));
     assert!(diff.contains("+    print(\"hello\")"));
 }
+
+#[test]
+fn mcp_invalid_arguments_return_invalid_params_before_compiler_execution() {
+    let root = make_temp_dir("mcp_invalid_arguments_root");
+    let capture = root.join("capture.json");
+    let file = make_temp_program("mcp_invalid_arguments", "print(1)\n");
+    let file = file.display().to_string();
+    let fake_fidan = make_fake_fidan(
+        &root,
+        &explain_context_response(Path::new(&file), vec![]),
+        &capture,
+    );
+    let envs = [("FIDAN_EXE", fake_fidan.display().to_string())];
+    let calls = [
+        (
+            "explain_target_context",
+            json!({"file": file, "line_start": -1}),
+        ),
+        (
+            "explain_target_context",
+            json!({"file": file, "line_start": "oops"}),
+        ),
+        (
+            "explain_target_context",
+            json!({"file": file, "line_end": 0}),
+        ),
+        (
+            "explain_target_context",
+            json!({"file": file, "unexpected": true}),
+        ),
+        ("explain_target_context", json!({"line_start": 1})),
+        ("explain_target_context", json!([])),
+        ("explain_target_context", json!("not-an-object")),
+        ("not_a_tool", json!({"file": file})),
+    ];
+
+    for (index, (name, arguments)) in calls.into_iter().enumerate() {
+        let response = run_mcp_request(
+            &envs,
+            json!({
+                "jsonrpc": "2.0",
+                "id": 100 + index,
+                "method": "tools/call",
+                "params": {"name": name, "arguments": arguments}
+            }),
+        );
+        assert_eq!(
+            response["error"]["code"], -32602,
+            "unexpected response for case {index}: {response}"
+        );
+        assert!(response["error"]["message"].is_string());
+        assert!(response.get("result").is_none());
+    }
+    assert!(
+        !capture.exists(),
+        "invalid requests must not reach the compiler"
+    );
+
+    let response = run_mcp_request(
+        &envs,
+        json!({
+            "jsonrpc": "2.0",
+            "id": 200,
+            "method": "tools/call",
+            "params": {
+                "name": "explain_target_context",
+                "arguments": {"file": file, "line_start": 1, "line_end": 1}
+            }
+        }),
+    );
+    assert_eq!(response["result"]["isError"], false, "{response}");
+    assert!(capture.exists());
+
+    std::fs::remove_file(&file).ok();
+    std::fs::remove_dir_all(&root).ok();
+}
+
+#[test]
+fn mcp_malformed_json_line_gets_parse_error_and_server_continues() {
+    let mut child = Command::new(env!("CARGO_BIN_EXE_fidan-ai-analysis-helper"))
+        .arg("mcp")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("launch MCP helper");
+    {
+        let stdin = child.stdin.as_mut().expect("helper stdin");
+        stdin
+            .write_all(b"not-json\n")
+            .expect("write malformed line");
+        stdin
+            .write_all(
+                serde_json::to_string(&json!({
+                    "jsonrpc": "2.0", "id": 9, "method": "ping"
+                }))
+                .expect("serialize ping")
+                .as_bytes(),
+            )
+            .expect("write ping");
+        stdin.write_all(b"\n").expect("write ping newline");
+    }
+    let output = child.wait_with_output().expect("wait for MCP helper");
+    assert!(
+        output.status.success(),
+        "stderr:\n{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let stdout = String::from_utf8(output.stdout).expect("stdout utf-8");
+    let messages = stdout
+        .lines()
+        .map(|line| serde_json::from_str::<Value>(line).expect("JSON-RPC response"))
+        .collect::<Vec<_>>();
+    assert_eq!(messages.len(), 2, "expected parse error and ping: {stdout}");
+    assert_eq!(messages[0]["id"], Value::Null);
+    assert_eq!(messages[0]["error"]["code"], -32700);
+    assert_eq!(messages[1]["id"], 9);
+    assert_eq!(messages[1]["result"], json!({}));
+}
