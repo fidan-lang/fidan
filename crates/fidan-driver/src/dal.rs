@@ -1075,7 +1075,7 @@ fn commit_metadata_pair(
     first: &Path,
     write_first: impl FnOnce() -> Result<()>,
     write_second: impl FnOnce() -> Result<()>,
-) -> Result<()> {
+) -> Result<Option<PathBuf>> {
     use std::io::Write;
     let backup = match fs::read(first) {
         Ok(bytes) => {
@@ -1121,15 +1121,15 @@ fn commit_metadata_pair(
         }
         return Err(error);
     }
-    if let Some(backup) = backup {
-        fs::remove_file(&backup).with_context(|| {
-            format!(
-                "metadata committed; remove retained backup `{}`",
-                backup.display()
-            )
-        })?;
+    if let Some(backup) = backup
+        && fs::remove_file(&backup).is_err()
+    {
+        // The metadata pair is committed; a retained backup is a cleanup
+        // leftover, not a commit failure. Surface it so callers do not
+        // falsely treat the transaction as rolled back.
+        return Ok(Some(backup));
     }
-    Ok(())
+    Ok(None)
 }
 
 fn remove_metadata_if_present(path: &Path) -> Result<()> {
@@ -1141,7 +1141,15 @@ fn remove_metadata_if_present(path: &Path) -> Result<()> {
 }
 
 /// Caller holds lock_dal_operation(project_root/.dal).
-pub fn write_project_state(root: &Path, manifest: &DalManifest, lock: &DalLock) -> Result<()> {
+///
+/// Returns the path of a retained backup file when the metadata pair was
+/// committed but its backup could not be removed; `None` on a clean commit.
+/// `Err` always means the metadata was not committed.
+pub fn write_project_state(
+    root: &Path,
+    manifest: &DalManifest,
+    lock: &DalLock,
+) -> Result<Option<PathBuf>> {
     commit_metadata_pair(
         &manifest_path(root),
         || write_manifest(root, manifest),
@@ -1156,7 +1164,15 @@ pub fn write_project_state(root: &Path, manifest: &DalManifest, lock: &DalLock) 
 }
 
 /// Caller holds lock_dal_operation(global_dal_dir(home)).
-pub fn write_global_state(home: &Path, roots: &DalDependencyRoots, lock: &DalLock) -> Result<()> {
+///
+/// Returns the path of a retained backup file when the metadata pair was
+/// committed but its backup could not be removed; `None` on a clean commit.
+/// `Err` always means the metadata was not committed.
+pub fn write_global_state(
+    home: &Path,
+    roots: &DalDependencyRoots,
+    lock: &DalLock,
+) -> Result<Option<PathBuf>> {
     commit_metadata_pair(
         &global_roots_path(home),
         || {

@@ -33,6 +33,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
+use std::time::{SystemTime, UNIX_EPOCH};
 
 use self::api::DalClient;
 use self::archive::{build_package_archive, install_downloaded_package};
@@ -472,7 +473,35 @@ fn run_add(
         })
         .unwrap_or_else(|| format!("={}", resolved.top_version));
 
-    if into.is_none() && !global {
+    let requested_package = resolved
+        .packages
+        .get(&package)
+        .with_context(|| format!("resolved package graph did not contain `{package}`"))?;
+    let installed_to = package_install_dir(&install_root, &package, &requested_package.version);
+    let import_name = module_dir_name(&package);
+
+    // Prepare the fallible CLI build before committing any dependency metadata, so a
+    // compile failure preserves the consumer's manifest, lockfile and previous binary.
+    let mut prepared_cli = None;
+    if into.is_none()
+        && let Some(cli_meta) =
+            read_manifest_if_exists(&installed_to)?.and_then(|manifest| manifest.cli)
+    {
+        let binary_root = if global {
+            global_bin_dir(global_home.as_ref().expect("global home is set"))
+        } else {
+            local_bin_dir(&project_root)
+        };
+        prepared_cli = Some(stage_package_cli(&installed_to, &cli_meta, &binary_root)?);
+    }
+
+    let mut cli_promotion = None;
+    if let Some(staged) = prepared_cli {
+        let backup = promote_staged_cli(&staged)?;
+        cli_promotion = Some((staged, backup));
+    }
+
+    let state_result = if into.is_none() && !global {
         let mut manifest = existing_manifest.unwrap_or(DalManifest {
             package: fidan_driver::dal::DalPackageMeta {
                 name: project_root
@@ -499,7 +528,7 @@ fn run_add(
             package.clone(),
             DalDependencySpec::detailed(manifest_requirement, features),
         );
-        write_project_state(&project_root, &manifest, &resolved.to_lock())?;
+        write_project_state(&project_root, &manifest, &resolved.to_lock())
     } else if into.is_none() && global {
         let mut roots = existing_global_roots.unwrap_or_default();
         let features = requested_requirements
@@ -514,28 +543,39 @@ fn run_add(
             global_home.as_ref().expect("global home is set"),
             &roots,
             &resolved.to_lock(),
-        )?;
+        )
+    } else {
+        Ok(None)
+    };
+    if let Err(error) = state_result {
+        if let Some((staged, backup)) = cli_promotion.as_ref()
+            && let Err(rollback_error) = rollback_promotion(&staged.target, backup.as_deref())
+        {
+            bail!("metadata commit failed ({error}); CLI rollback also failed ({rollback_error})");
+        }
+        return Err(error);
     }
-
-    let requested_package = resolved
-        .packages
-        .get(&package)
-        .with_context(|| format!("resolved package graph did not contain `{package}`"))?;
-    let installed_to = package_install_dir(&install_root, &package, &requested_package.version);
-    let import_name = module_dir_name(&package);
+    let retained_metadata_backup = state_result.expect("state result handled above");
 
     let mut extra_note = None;
-    if into.is_none()
-        && let Some(cli_meta) =
-            read_manifest_if_exists(&installed_to)?.and_then(|manifest| manifest.cli)
-    {
-        let binary_root = if global {
-            global_bin_dir(global_home.as_ref().expect("global home is set"))
-        } else {
-            local_bin_dir(&project_root)
-        };
-        let binary_path = build_package_cli(&installed_to, &cli_meta, &binary_root)?;
+    if let Some((staged, backup)) = cli_promotion {
+        // The transaction is committed: finalize the promoted binary by
+        // removing the retained backup. A cleanup failure must not roll
+        // back a completed transaction; surface it as a note instead.
+        if let Some(backup_path) = backup
+            && fs::remove_file(&backup_path).is_err()
+        {
+            render_message_to_stderr(
+                Severity::Note,
+                "dal",
+                &format!(
+                    "update committed; retained previous binary `{}` could not be removed",
+                    backup_path.display()
+                ),
+            );
+        }
         if global {
+            let binary_root = global_bin_dir(global_home.as_ref().expect("global home is set"));
             ensure_persistent_path_entry(&binary_root).with_context(|| {
                 format!(
                     "failed to add `{}` to the persistent PATH",
@@ -543,7 +583,22 @@ fn run_add(
                 )
             })?;
         }
-        extra_note = Some(format!("Built CLI binary at {}", binary_path.display()));
+        extra_note = Some(format!("Built CLI binary at {}", staged.target.display()));
+    }
+
+    // Best-effort cleanup of a retained metadata backup; the commit itself
+    // is durable, so a leftover file is reported but not fatal.
+    if let Some(backup_path) = retained_metadata_backup
+        && fs::remove_file(&backup_path).is_err()
+    {
+        render_message_to_stderr(
+            Severity::Note,
+            "dal",
+            &format!(
+                "metadata committed; retained backup `{}` could not be removed",
+                backup_path.display()
+            ),
+        );
     }
 
     println!(
@@ -622,7 +677,7 @@ fn remove_local_package(package: &str, project_root: &Path) -> Result<()> {
     let install_root = local_package_store(project_root);
     let removed_packages = removed_installed_packages(&existing_lock, &next_lock, &install_root);
 
-    write_project_state(project_root, &manifest, &next_lock)?;
+    let _retained_backup = write_project_state(project_root, &manifest, &next_lock)?;
     let removed_cli = remove_package_cli_binary(
         package,
         &existing_lock,
@@ -679,7 +734,7 @@ fn remove_global_package(package: &str, home: &Path) -> Result<()> {
     };
 
     if removed_direct_root {
-        write_global_state(home, &roots, &next_lock)?;
+        let _retained_backup = write_global_state(home, &roots, &next_lock)?;
     }
     let removed_cli = remove_package_cli_binary(package, &existing_lock, &install_root, &bin_root)?;
 
@@ -855,7 +910,25 @@ fn run_package(path: &std::path::Path, output: Option<PathBuf>) -> Result<()> {
     Ok(())
 }
 
-fn build_package_cli(package_root: &Path, cli: &DalCliMeta, bin_root: &Path) -> Result<PathBuf> {
+struct StagedCli {
+    staged: PathBuf,
+    target: PathBuf,
+}
+
+/// Unique middle segment for staging/backup file names (pid + nanosecond nonce).
+fn staged_cli_nonce() -> String {
+    let nonce = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_nanos();
+    format!("{}-{nonce}", std::process::id())
+}
+
+/// Compile a package's CLI to a staging path without touching any existing binary.
+///
+/// The staging file name already carries the platform executable suffix, so the
+/// compiler backend uses it verbatim instead of appending `.exe` on Windows.
+fn stage_package_cli(package_root: &Path, cli: &DalCliMeta, bin_root: &Path) -> Result<StagedCli> {
     fs::create_dir_all(bin_root)
         .with_context(|| format!("cannot create {}", bin_root.display()))?;
     let entry_path = package_root.join(fidan_driver::dal::remap_source_relative_path(Path::new(
@@ -868,16 +941,79 @@ fn build_package_cli(package_root: &Path, cli: &DalCliMeta, bin_root: &Path) -> 
             entry_path.display()
         );
     }
-    let output = bin_root.join(cli_binary_stem(cli)?);
+    let stem = cli_binary_stem(cli)?;
+    let suffix = if cfg!(windows) { ".exe" } else { "" };
+    // The final destination must carry the platform executable suffix too:
+    // `cli_binary_stem()` returns the bare entry stem, and promotion renames
+    // the staged binary onto this exact path.
+    let target = bin_root.join(format!("{stem}{suffix}"));
+    let staged = bin_root.join(format!("{stem}.fidan-new-{}{suffix}", staged_cli_nonce()));
     let frontend = compile_file_to_mir(&entry_path)?;
     let opts = CompileOptions {
         input: entry_path.clone(),
-        output: Some(output.clone()),
+        output: Some(staged.clone()),
         mode: ExecutionMode::Build,
         ..Default::default()
     };
-    compile(&Session::new(), frontend.mir, frontend.interner, &opts)?;
-    Ok(output)
+    let compiled = compile(&Session::new(), frontend.mir, frontend.interner, &opts);
+    if compiled.is_err() {
+        let _ = fs::remove_file(&staged);
+    }
+    compiled.with_context(|| format!("cannot build package CLI `{stem}`"))?;
+    Ok(StagedCli { staged, target })
+}
+
+/// Move a staged CLI into place, backing up any previous binary.
+///
+/// Returns the backup path when an existing binary was replaced; the caller can
+/// pass it to [`rollback_promotion`] if a later step fails.
+fn promote_staged_cli(staged: &StagedCli) -> Result<Option<PathBuf>> {
+    let backup = if staged.target.exists() {
+        let file_name = staged
+            .target
+            .file_name()
+            .and_then(|name| name.to_str())
+            .context("CLI binary target has no file name")?;
+        let suffix = if cfg!(windows) { ".exe" } else { "" };
+        let backup = staged
+            .target
+            .parent()
+            .context("CLI binary target has no parent")?
+            .join(format!(
+                "{file_name}.fidan-old-{}{suffix}",
+                staged_cli_nonce()
+            ));
+        fs::rename(&staged.target, &backup)?;
+        Some(backup)
+    } else {
+        None
+    };
+    if let Err(error) = fs::rename(&staged.staged, &staged.target) {
+        if let Some(backup_path) = &backup
+            && let Err(restore_error) = fs::rename(backup_path, &staged.target)
+        {
+            bail!(
+                "CLI install failed ({error}); rollback failed ({restore_error}); previous binary preserved at {}",
+                backup_path.display()
+            );
+        }
+        let _ = fs::remove_file(&staged.staged);
+        return Err(error.into());
+    }
+    Ok(backup)
+}
+
+/// Undo a successful [`promote_staged_cli`]: restore the backed-up binary, or
+/// remove the newly promoted one when no binary existed before.
+fn rollback_promotion(target: &Path, backup: Option<&Path>) -> Result<()> {
+    match backup {
+        Some(backup_path) => fs::rename(backup_path, target).map_err(Into::into),
+        None => match fs::remove_file(target) {
+            Ok(()) => Ok(()),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
+            Err(error) => Err(error.into()),
+        },
+    }
 }
 
 fn run_publish(path: &std::path::Path, registry: Option<String>) -> Result<()> {
