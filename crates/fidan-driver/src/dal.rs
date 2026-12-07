@@ -1121,13 +1121,16 @@ fn commit_metadata_pair(
         }
         return Err(error);
     }
-    if let Some(backup) = backup
-        && fs::remove_file(&backup).is_err()
-    {
-        // The metadata pair is committed; a retained backup is a cleanup
-        // leftover, not a commit failure. Surface it so callers do not
-        // falsely treat the transaction as rolled back.
-        return Ok(Some(backup));
+    if let Some(backup) = backup {
+        match fs::remove_file(&backup) {
+            Ok(()) => {}
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(error) => {
+                // Cleanup cannot undo a committed pair; preserve the original for recovery.
+                fidan_diagnostics::tracing::debug!(backup = %backup.display(), error = %error, "metadata committed with retained backup");
+                return Ok(Some(backup));
+            }
+        }
     }
     Ok(None)
 }
@@ -1144,7 +1147,7 @@ fn remove_metadata_if_present(path: &Path) -> Result<()> {
 ///
 /// Returns the path of a retained backup file when the metadata pair was
 /// committed but its backup could not be removed; `None` on a clean commit.
-/// `Err` always means the metadata was not committed.
+/// On `Err`, a checked write failed; if rollback also failed, the error identifies the retained original.
 pub fn write_project_state(
     root: &Path,
     manifest: &DalManifest,
@@ -1167,7 +1170,7 @@ pub fn write_project_state(
 ///
 /// Returns the path of a retained backup file when the metadata pair was
 /// committed but its backup could not be removed; `None` on a clean commit.
-/// `Err` always means the metadata was not committed.
+/// On `Err`, a checked write failed; if rollback also failed, the error identifies the retained original.
 pub fn write_global_state(
     home: &Path,
     roots: &DalDependencyRoots,
@@ -1244,6 +1247,80 @@ mod atomic_metadata_tests {
         assert_eq!(fs::read_dir(&root).unwrap().count(), 2);
         fs::remove_dir_all(root).unwrap();
     }
+    #[cfg(windows)]
+    #[test]
+    fn committed_metadata_reports_locked_backup_without_reverting_new_state() {
+        use std::cell::RefCell;
+        use std::os::windows::fs::OpenOptionsExt;
+        let root = temporary_project();
+        let first = root.join("dal.toml");
+        let second = root.join("dal.lock");
+        fs::write(&first, b"old manifest").unwrap();
+        fs::write(&second, b"old lock").unwrap();
+        let held = RefCell::new(None);
+        let backup = commit_metadata_pair(
+            &first,
+            || {
+                fs::write(&first, b"new manifest")?;
+                Ok(())
+            },
+            || {
+                fs::write(&second, b"new lock")?;
+                let backup = fs::read_dir(&root)?
+                    .map(|entry| entry.unwrap().path())
+                    .find(|path| path.to_string_lossy().contains("dal-backup-"))
+                    .expect("metadata backup");
+                held.replace(Some(
+                    fs::OpenOptions::new()
+                        .read(true)
+                        .share_mode(3)
+                        .open(backup)?,
+                ));
+                Ok(())
+            },
+        )
+        .unwrap()
+        .expect("committed backup must be surfaced, not returned as an error");
+        assert_eq!(fs::read(&first).unwrap(), b"new manifest");
+        assert_eq!(fs::read(&second).unwrap(), b"new lock");
+        assert_eq!(fs::read(&backup).unwrap(), b"old manifest");
+        drop(held);
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn committed_metadata_does_not_report_an_already_removed_backup() {
+        let root = temporary_project();
+        let first = root.join("dal.toml");
+        let second = root.join("dal.lock");
+        fs::write(&first, b"old manifest").unwrap();
+        let backup = commit_metadata_pair(
+            &first,
+            || {
+                fs::write(&first, b"new manifest")?;
+                Ok(())
+            },
+            || {
+                fs::write(&second, b"new lock")?;
+                for entry in fs::read_dir(&root)? {
+                    let path = entry?.path();
+                    if path.to_string_lossy().contains("dal-backup-") {
+                        fs::remove_file(path)?;
+                    }
+                }
+                Ok(())
+            },
+        )
+        .unwrap();
+        assert!(
+            backup.is_none(),
+            "a nonexistent backup is not a recovery file"
+        );
+        assert_eq!(fs::read(first).unwrap(), b"new manifest");
+        assert_eq!(fs::read(second).unwrap(), b"new lock");
+        fs::remove_dir_all(root).unwrap();
+    }
+
     #[cfg(windows)]
     #[test]
     fn windows_denied_atomic_replacement_preserves_previous_file() {

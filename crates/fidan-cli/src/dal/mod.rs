@@ -551,11 +551,14 @@ fn run_add(
         if let Some((staged, backup)) = cli_promotion.as_ref()
             && let Err(rollback_error) = rollback_promotion(&staged.target, backup.as_deref())
         {
-            bail!("metadata commit failed ({error}); CLI rollback also failed ({rollback_error})");
+            bail!(
+                "metadata commit failed ({error:#}); CLI rollback also failed ({rollback_error:#})"
+            );
         }
         return Err(error);
     }
     let retained_metadata_backup = state_result.expect("state result handled above");
+    report_retained_metadata_backup(retained_metadata_backup);
 
     let mut extra_note = None;
     if let Some((staged, backup)) = cli_promotion {
@@ -563,13 +566,14 @@ fn run_add(
         // removing the retained backup. A cleanup failure must not roll
         // back a completed transaction; surface it as a note instead.
         if let Some(backup_path) = backup
-            && fs::remove_file(&backup_path).is_err()
+            && let Err(error) = fs::remove_file(&backup_path)
+            && error.kind() != io::ErrorKind::NotFound
         {
             render_message_to_stderr(
                 Severity::Note,
                 "dal",
                 &format!(
-                    "update committed; retained previous binary `{}` could not be removed",
+                    "update committed; retained previous binary `{}` could not be removed: {error}",
                     backup_path.display()
                 ),
             );
@@ -584,21 +588,6 @@ fn run_add(
             })?;
         }
         extra_note = Some(format!("Built CLI binary at {}", staged.target.display()));
-    }
-
-    // Best-effort cleanup of a retained metadata backup; the commit itself
-    // is durable, so a leftover file is reported but not fatal.
-    if let Some(backup_path) = retained_metadata_backup
-        && fs::remove_file(&backup_path).is_err()
-    {
-        render_message_to_stderr(
-            Severity::Note,
-            "dal",
-            &format!(
-                "metadata committed; retained backup `{}` could not be removed",
-                backup_path.display()
-            ),
-        );
     }
 
     println!(
@@ -677,7 +666,7 @@ fn remove_local_package(package: &str, project_root: &Path) -> Result<()> {
     let install_root = local_package_store(project_root);
     let removed_packages = removed_installed_packages(&existing_lock, &next_lock, &install_root);
 
-    let _retained_backup = write_project_state(project_root, &manifest, &next_lock)?;
+    report_retained_metadata_backup(write_project_state(project_root, &manifest, &next_lock)?);
     let removed_cli = remove_package_cli_binary(
         package,
         &existing_lock,
@@ -734,7 +723,7 @@ fn remove_global_package(package: &str, home: &Path) -> Result<()> {
     };
 
     if removed_direct_root {
-        let _retained_backup = write_global_state(home, &roots, &next_lock)?;
+        report_retained_metadata_backup(write_global_state(home, &roots, &next_lock)?);
     }
     let removed_cli = remove_package_cli_binary(package, &existing_lock, &install_root, &bin_root)?;
 
@@ -823,17 +812,19 @@ fn remove_package_cli_binary(
 
 fn cli_binary_candidates(bin_root: &Path, cli: &DalCliMeta) -> Result<Vec<PathBuf>> {
     let stem = cli_binary_stem(cli)?;
-    let candidates = vec![bin_root.join(&stem)];
+    let raw = bin_root.join(&stem);
+    let mut candidates = vec![fidan_driver::executable_path(&raw)];
+    if !candidates.contains(&raw) {
+        candidates.push(raw);
+    }
     #[cfg(target_os = "windows")]
     {
-        let mut candidates = candidates;
-        candidates.push(bin_root.join(format!("{stem}.exe")));
-        Ok(candidates)
+        let legacy = bin_root.join(format!("{stem}.exe"));
+        if !candidates.contains(&legacy) {
+            candidates.push(legacy);
+        }
     }
-    #[cfg(not(target_os = "windows"))]
-    {
-        Ok(candidates)
-    }
+    Ok(candidates)
 }
 
 fn cleanup_empty_local_layout(project_root: &Path) -> Result<()> {
@@ -915,6 +906,19 @@ struct StagedCli {
     target: PathBuf,
 }
 
+fn report_retained_metadata_backup(backup: Option<PathBuf>) {
+    if let Some(path) = backup {
+        render_message_to_stderr(
+            Severity::Note,
+            "dal",
+            &format!(
+                "metadata committed; original backup retained at `{}`",
+                path.display()
+            ),
+        );
+    }
+}
+
 /// Unique middle segment for staging/backup file names (pid + nanosecond nonce).
 fn staged_cli_nonce() -> String {
     let nonce = SystemTime::now()
@@ -942,12 +946,13 @@ fn stage_package_cli(package_root: &Path, cli: &DalCliMeta, bin_root: &Path) -> 
         );
     }
     let stem = cli_binary_stem(cli)?;
-    let suffix = if cfg!(windows) { ".exe" } else { "" };
-    // The final destination must carry the platform executable suffix too:
-    // `cli_binary_stem()` returns the bare entry stem, and promotion renames
-    // the staged binary onto this exact path.
-    let target = bin_root.join(format!("{stem}{suffix}"));
-    let staged = bin_root.join(format!("{stem}.fidan-new-{}{suffix}", staged_cli_nonce()));
+    let target = fidan_driver::executable_path(&bin_root.join(&stem));
+    // Keep the nonce before a final extension so the backend's .o/.obj path is unique too.
+    let extension = if cfg!(windows) { "exe" } else { "tmp" };
+    let staged = bin_root.join(format!(
+        "{stem}.fidan-new-{}.{extension}",
+        staged_cli_nonce()
+    ));
     let frontend = compile_file_to_mir(&entry_path)?;
     let opts = CompileOptions {
         input: entry_path.clone(),
@@ -955,12 +960,25 @@ fn stage_package_cli(package_root: &Path, cli: &DalCliMeta, bin_root: &Path) -> 
         mode: ExecutionMode::Build,
         ..Default::default()
     };
-    let compiled = compile(&Session::new(), frontend.mir, frontend.interner, &opts);
-    if compiled.is_err() {
-        let _ = fs::remove_file(&staged);
-    }
-    compiled.with_context(|| format!("cannot build package CLI `{stem}`"))?;
+    compile(&Session::new(), frontend.mir, frontend.interner, &opts)
+        .map_err(|error| cleanup_staged_cli(&staged, error))
+        .with_context(|| format!("cannot build package CLI `{stem}`"))?;
     Ok(StagedCli { staged, target })
+}
+
+fn cleanup_staged_cli(staged: &Path, mut error: anyhow::Error) -> anyhow::Error {
+    let object = staged.with_extension(if cfg!(windows) { "obj" } else { "o" });
+    for path in [staged, object.as_path()] {
+        if let Err(cleanup) = fs::remove_file(path)
+            && cleanup.kind() != io::ErrorKind::NotFound
+        {
+            error = error.context(format!(
+                "CLI staging cleanup failed; artifact retained at `{}`: {cleanup}",
+                path.display()
+            ));
+        }
+    }
+    error
 }
 
 /// Move a staged CLI into place, backing up any previous binary.
@@ -968,50 +986,65 @@ fn stage_package_cli(package_root: &Path, cli: &DalCliMeta, bin_root: &Path) -> 
 /// Returns the backup path when an existing binary was replaced; the caller can
 /// pass it to [`rollback_promotion`] if a later step fails.
 fn promote_staged_cli(staged: &StagedCli) -> Result<Option<PathBuf>> {
-    let backup = if staged.target.exists() {
-        let file_name = staged
-            .target
-            .file_name()
-            .and_then(|name| name.to_str())
-            .context("CLI binary target has no file name")?;
-        let suffix = if cfg!(windows) { ".exe" } else { "" };
-        let backup = staged
-            .target
-            .parent()
-            .context("CLI binary target has no parent")?
-            .join(format!(
-                "{file_name}.fidan-old-{}{suffix}",
-                staged_cli_nonce()
-            ));
-        fs::rename(&staged.target, &backup)?;
-        Some(backup)
-    } else {
-        None
-    };
-    if let Err(error) = fs::rename(&staged.staged, &staged.target) {
-        if let Some(backup_path) = &backup
-            && let Err(restore_error) = fs::rename(backup_path, &staged.target)
-        {
-            bail!(
-                "CLI install failed ({error}); rollback failed ({restore_error}); previous binary preserved at {}",
-                backup_path.display()
-            );
+    let promotion = (|| {
+        let backup = if staged.target.exists() {
+            let file_name = staged
+                .target
+                .file_name()
+                .and_then(|name| name.to_str())
+                .context("CLI binary target has no file name")?;
+            let suffix = if cfg!(windows) { ".exe" } else { "" };
+            let backup = staged
+                .target
+                .parent()
+                .context("CLI binary target has no parent")?
+                .join(format!(
+                    "{file_name}.fidan-old-{}{suffix}",
+                    staged_cli_nonce()
+                ));
+            fs::rename(&staged.target, &backup).with_context(|| {
+                format!("cannot back up previous CLI `{}`", staged.target.display())
+            })?;
+            Some(backup)
+        } else {
+            None
+        };
+        if let Err(error) = fs::rename(&staged.staged, &staged.target) {
+            if let Some(backup_path) = &backup
+                && let Err(restore_error) = fs::rename(backup_path, &staged.target)
+            {
+                bail!(
+                    "CLI install failed ({error}); rollback failed ({restore_error}); previous binary preserved at {}",
+                    backup_path.display()
+                );
+            }
+            return Err(error.into());
         }
-        let _ = fs::remove_file(&staged.staged);
-        return Err(error.into());
-    }
-    Ok(backup)
+        Ok(backup)
+    })();
+    promotion.map_err(|error| cleanup_staged_cli(&staged.staged, error))
 }
 
 /// Undo a successful [`promote_staged_cli`]: restore the backed-up binary, or
 /// remove the newly promoted one when no binary existed before.
 fn rollback_promotion(target: &Path, backup: Option<&Path>) -> Result<()> {
     match backup {
-        Some(backup_path) => fs::rename(backup_path, target).map_err(Into::into),
+        Some(backup_path) => fs::rename(backup_path, target).with_context(|| {
+            format!(
+                "cannot restore previous CLI `{}`; original retained at `{}`",
+                target.display(),
+                backup_path.display()
+            )
+        }),
         None => match fs::remove_file(target) {
             Ok(()) => Ok(()),
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
-            Err(error) => Err(error.into()),
+            Err(error) => Err(error).with_context(|| {
+                format!(
+                    "cannot remove newly promoted CLI `{}`; no previous binary existed",
+                    target.display()
+                )
+            }),
         },
     }
 }
@@ -1316,6 +1349,114 @@ mod tests {
             err.to_string().contains("invalid package feature syntax"),
             "unexpected error: {err}"
         );
+    }
+
+    #[test]
+    fn failed_cli_promotion_cleans_its_staged_object_and_restores_original() -> Result<()> {
+        let root = make_temp_dir("fidan_cli_promotion_cleanup");
+        let staged = StagedCli {
+            staged: root.join("tool.fidan-new-TEST.exe"),
+            target: root.join("tool.exe"),
+        };
+        fs::write(&staged.target, b"original executable")?;
+        let object = staged
+            .staged
+            .with_extension(if cfg!(windows) { "obj" } else { "o" });
+        fs::write(&object, b"staged object")?;
+
+        assert!(promote_staged_cli(&staged).is_err());
+        assert_eq!(fs::read(&staged.target)?, b"original executable");
+        assert!(!object.exists(), "failed promotion must remove its object");
+        assert_eq!(fs::read_dir(&root)?.count(), 1);
+        fs::remove_dir_all(root)?;
+        Ok(())
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn denied_cli_promotion_cleans_prepared_executable_and_object() -> Result<()> {
+        use std::os::windows::fs::OpenOptionsExt;
+        let root = make_temp_dir("fidan_cli_locked_promotion");
+        let staged = StagedCli {
+            staged: root.join("tool.fidan-new-TEST.exe"),
+            target: root.join("tool.exe"),
+        };
+        fs::write(&staged.target, b"original executable")?;
+        fs::write(&staged.staged, b"prepared executable")?;
+        let object = staged.staged.with_extension("obj");
+        fs::write(&object, b"prepared object")?;
+        let held = fs::OpenOptions::new()
+            .read(true)
+            .share_mode(3)
+            .open(&staged.target)?;
+
+        assert!(promote_staged_cli(&staged).is_err());
+        assert_eq!(fs::read(&staged.target)?, b"original executable");
+        assert!(
+            !staged.staged.exists(),
+            "failed first rename must remove staging"
+        );
+        assert!(!object.exists());
+        drop(held);
+        assert_eq!(fs::read_dir(&root)?.count(), 1);
+        fs::remove_dir_all(root)?;
+        Ok(())
+    }
+
+    #[test]
+    fn failed_cli_rollback_identifies_preserved_backup_and_target() -> Result<()> {
+        let root = make_temp_dir("fidan_cli_rollback_recovery");
+        let target = root.join("tool.exe");
+        let backup = root.join("tool.fidan-old-TEST.exe");
+        fs::create_dir(&target)?;
+        fs::write(target.join("held"), b"prevent replacement")?;
+        fs::write(&backup, b"original executable")?;
+
+        let error = rollback_promotion(&target, Some(&backup)).unwrap_err();
+        let message = format!("{error:#}");
+        assert!(message.contains(&backup.display().to_string()), "{message}");
+        assert!(message.contains(&target.display().to_string()), "{message}");
+        assert_eq!(fs::read(&backup)?, b"original executable");
+        fs::remove_dir_all(root)?;
+        Ok(())
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn denied_cli_promotion_reports_staging_when_cleanup_is_also_denied() -> Result<()> {
+        use std::os::windows::fs::OpenOptionsExt;
+        let root = make_temp_dir("fidan_cli_staging_recovery");
+        let staged = StagedCli {
+            staged: root.join("tool.fidan-new-TEST.exe"),
+            target: root.join("tool.exe"),
+        };
+        fs::write(&staged.target, b"original executable")?;
+        fs::write(&staged.staged, b"prepared executable")?;
+        let held_target = fs::OpenOptions::new()
+            .read(true)
+            .share_mode(3)
+            .open(&staged.target)?;
+        let held_staged = fs::OpenOptions::new()
+            .read(true)
+            .share_mode(3)
+            .open(&staged.staged)?;
+
+        let error = promote_staged_cli(&staged).unwrap_err();
+        let message = format!("{error:#}");
+        assert!(
+            message.contains(&staged.staged.display().to_string()),
+            "{message}"
+        );
+        assert!(
+            message.contains(&staged.target.display().to_string()),
+            "{message}"
+        );
+        assert_eq!(fs::read(&staged.target)?, b"original executable");
+        assert_eq!(fs::read(&staged.staged)?, b"prepared executable");
+        drop(held_staged);
+        drop(held_target);
+        fs::remove_dir_all(root)?;
+        Ok(())
     }
 
     fn write_installed_package(root: &Path, with_cli: bool) -> Result<()> {
