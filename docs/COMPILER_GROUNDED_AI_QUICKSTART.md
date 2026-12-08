@@ -64,7 +64,7 @@ fidan fix broken.fdn --ai
 fidan exec ai mcp
 ```
 
-This is a **stdio MCP server** for a configured client, not an interactive terminal chat. It provides compiler-grounded tools for diagnostics, symbol information, types, call relationships, static traces, and fix previews. Configure your MCP client to spawn the command; do not expose the helper as an unauthenticated network service.
+This is a **stdio MCP server** for a configured client, not an interactive terminal chat. It provides compiler-grounded tools for diagnostics, symbol information, types, call relationships, static traces, and fix previews. `get_diagnostics` and `explain_target_context` include import-resolution errors and diagnostics from reached imported modules with their original source file and line; when a line range is requested, entry-file diagnostics are filtered to that range while dependency diagnostics can still appear alongside it. File-aware diagnostic display in helper prompts requires the updated `ai-analysis` helper, while legacy payloads without a `file` field fall back to the requested entry file. Configure your MCP client to spawn the command; do not expose the helper as an unauthenticated network service.
 
 ## What this does not claim
 

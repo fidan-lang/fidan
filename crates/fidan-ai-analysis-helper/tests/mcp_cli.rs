@@ -305,6 +305,7 @@ fn mcp_get_diagnostics_returns_structured_diagnostics() {
         &explain_context_response(
             &file,
             vec![AiDiagnosticSummary {
+                file: Some(file.clone()),
                 severity: "error".to_string(),
                 code: "E0101".to_string(),
                 message: "undefined name `completely_unknown_xyz`".to_string(),
@@ -531,6 +532,7 @@ fn mcp_suggest_fix_returns_validated_hunks() {
         &explain_context_response(
             &file,
             vec![AiDiagnosticSummary {
+                file: Some(file.clone()),
                 severity: "error".to_string(),
                 code: "E0101".to_string(),
                 message: "undefined name `completely_unknown_xyz`".to_string(),
@@ -602,6 +604,7 @@ fn mcp_apply_fix_preview_returns_unified_diff() {
         &explain_context_response(
             &file,
             vec![AiDiagnosticSummary {
+                file: Some(file.clone()),
                 severity: "error".to_string(),
                 code: "E0101".to_string(),
                 message: "undefined name `completely_unknown_xyz`".to_string(),
@@ -656,4 +659,393 @@ fn mcp_apply_fix_preview_returns_unified_diff() {
     assert!(diff.contains("+++ "));
     assert!(diff.contains("-    print(completely_unknown_xyz)"));
     assert!(diff.contains("+    print(\"hello\")"));
+}
+
+fn real_fidan_exe() -> PathBuf {
+    static BIN: std::sync::OnceLock<PathBuf> = std::sync::OnceLock::new();
+    BIN.get_or_init(|| {
+        if let Ok(path) = std::env::var("FIDAN_EXE")
+            && !path.trim().is_empty()
+        {
+            return PathBuf::from(path);
+        }
+        let helper_exe = PathBuf::from(env!("CARGO_BIN_EXE_fidan-ai-analysis-helper"));
+        let bin_name = if cfg!(windows) { "fidan.exe" } else { "fidan" };
+        let sibling = helper_exe
+            .parent()
+            .expect("helper executable should have a parent dir")
+            .join(bin_name);
+        if sibling.is_file() {
+            return sibling;
+        }
+        let workspace_root = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .parent()
+            .and_then(Path::parent)
+            .expect("workspace root");
+        let status = Command::new(env!("CARGO"))
+            .args(["build", "--locked", "-p", "fidan-cli"])
+            .current_dir(workspace_root)
+            .status()
+            .expect("build fidan-cli binary for real-compiler MCP test");
+        assert!(status.success(), "cargo build -p fidan-cli failed");
+        assert!(
+            sibling.is_file(),
+            "expected built fidan binary at {}",
+            sibling.display()
+        );
+        sibling
+    })
+    .clone()
+}
+
+fn extract_check_codes(stderr: &str) -> std::collections::BTreeSet<String> {
+    let mut codes = std::collections::BTreeSet::new();
+    let bytes = stderr.as_bytes();
+    for i in 0..bytes.len() {
+        if bytes[i] == b'['
+            && i + 6 < bytes.len()
+            && bytes[i + 6] == b']'
+            && matches!(bytes[i + 1], b'E' | b'W' | b'R')
+            && bytes[i + 2..i + 6].iter().all(u8::is_ascii_digit)
+            && let Ok(code) = std::str::from_utf8(&bytes[i + 1..i + 6])
+        {
+            codes.insert(code.to_string());
+        }
+    }
+    codes
+}
+
+fn run_real_check_codes(fidan: &Path, entry: &Path) -> (bool, std::collections::BTreeSet<String>) {
+    let output = Command::new(fidan)
+        .args(["check", "--max-errors", "0"])
+        .arg(entry)
+        .output()
+        .expect("run fidan check");
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    (output.status.success(), extract_check_codes(&stderr))
+}
+
+fn same_path(left: &Path, right: &Path) -> bool {
+    left == right
+        || match (left.canonicalize(), right.canonicalize()) {
+            (Ok(a), Ok(b)) => a == b,
+            _ => false,
+        }
+}
+
+#[test]
+fn mcp_get_diagnostics_accepts_legacy_payload_without_file_field() {
+    let root = make_temp_dir("mcp_legacy_diag_root");
+    let capture = root.join("capture.json");
+    let file = make_temp_program(
+        "mcp_legacy_diag",
+        "action main {\n    print(completely_unknown_xyz)\n}\nmain()\n",
+    );
+    let legacy_response = json!({
+        "protocol_version": AI_ANALYSIS_PROTOCOL_VERSION,
+        "success": true,
+        "result": {
+            "kind": "explain_context",
+            "file": file,
+            "line_start": 1,
+            "line_end": 4,
+            "total_lines": 4,
+            "selected_source": "action main {\n    print(completely_unknown_xyz)\n}\nmain()\n",
+            "deterministic_lines": [],
+            "module_outline": [],
+            "dependencies": [],
+            "related_symbols": [],
+            "diagnostics": [{
+                "severity": "error",
+                "code": "E0101",
+                "message": "undefined name `completely_unknown_xyz`",
+                "line": 2
+            }],
+            "call_graph": [],
+            "type_map": [],
+            "runtime_trace": null
+        },
+        "error": null
+    })
+    .to_string();
+    let fake_fidan = make_fake_fidan(&root, &legacy_response, &capture);
+
+    let response = run_mcp_request(
+        &[("FIDAN_EXE", fake_fidan.display().to_string())],
+        json!({
+            "jsonrpc": "2.0",
+            "id": 10,
+            "method": "tools/call",
+            "params": {
+                "name": "get_diagnostics",
+                "arguments": { "file": file }
+            }
+        }),
+    );
+
+    std::fs::remove_file(&file).ok();
+    std::fs::remove_dir_all(&root).ok();
+
+    assert_eq!(response["result"]["isError"], false);
+    let diagnostics = response["result"]["structuredContent"]
+        .as_array()
+        .expect("structured diagnostics array");
+    assert_eq!(diagnostics.len(), 1);
+    assert_eq!(diagnostics[0]["code"], "E0101");
+    assert_eq!(diagnostics[0]["line"], 2);
+    assert!(diagnostics[0].get("file").is_none());
+}
+
+#[test]
+fn mcp_get_diagnostics_real_compiler_missing_import_matches_check_codes() {
+    let fidan = real_fidan_exe();
+    let root = make_temp_dir("mcp_real_missing_import");
+    let entry = root.join("case.fdn");
+    std::fs::write(&entry, "use \"./does-not-exist.fdn\"\n").unwrap();
+
+    let (check_ok, check_codes) = run_real_check_codes(&fidan, &entry);
+    assert!(!check_ok, "fidan check should fail on missing import");
+    assert!(check_codes.contains("E0106"));
+
+    let response = run_mcp_request(
+        &[("FIDAN_EXE", fidan.display().to_string())],
+        json!({
+            "jsonrpc": "2.0",
+            "id": 20,
+            "method": "tools/call",
+            "params": {
+                "name": "get_diagnostics",
+                "arguments": { "file": entry }
+            }
+        }),
+    );
+
+    assert_eq!(response["result"]["isError"], false);
+    let diagnostics = response["result"]["structuredContent"]
+        .as_array()
+        .expect("structured diagnostics array");
+    let mcp_codes: std::collections::BTreeSet<String> = diagnostics
+        .iter()
+        .filter_map(|d| d["code"].as_str().map(str::to_string))
+        .collect();
+    assert_eq!(mcp_codes, check_codes);
+    let missing = diagnostics
+        .iter()
+        .find(|d| d["code"] == "E0106")
+        .expect("E0106 in MCP diagnostics");
+    assert_eq!(missing["line"], 1);
+    assert!(same_path(
+        Path::new(missing["file"].as_str().expect("diagnostic file")),
+        &entry
+    ));
+
+    std::fs::remove_dir_all(&root).ok();
+}
+
+#[test]
+fn mcp_get_diagnostics_real_compiler_valid_import_has_no_false_e0101() {
+    let fidan = real_fidan_exe();
+    let root = make_temp_dir("mcp_real_valid_import");
+    let dep = root.join("dep.fdn");
+    let entry = root.join("main.fdn");
+    std::fs::write(&dep, "var value oftype integer = 42\n").unwrap();
+    std::fs::write(
+        &entry,
+        "use \"./dep.fdn\"\naction main {\n    print(value)\n}\nmain()\n",
+    )
+    .unwrap();
+
+    let (check_ok, check_codes) = run_real_check_codes(&fidan, &entry);
+    assert!(check_ok, "fidan check should pass on valid import");
+    assert!(check_codes.is_empty());
+
+    let response = run_mcp_request(
+        &[("FIDAN_EXE", fidan.display().to_string())],
+        json!({
+            "jsonrpc": "2.0",
+            "id": 21,
+            "method": "tools/call",
+            "params": {
+                "name": "get_diagnostics",
+                "arguments": { "file": entry }
+            }
+        }),
+    );
+
+    assert_eq!(response["result"]["isError"], false);
+    let diagnostics = response["result"]["structuredContent"]
+        .as_array()
+        .expect("structured diagnostics array");
+    assert!(
+        diagnostics.is_empty(),
+        "valid import should produce no diagnostics (no false E0101), got: {diagnostics:?}"
+    );
+
+    std::fs::remove_dir_all(&root).ok();
+}
+
+#[test]
+fn mcp_get_diagnostics_real_compiler_transitively_broken_import_preserves_file_and_line() {
+    let fidan = real_fidan_exe();
+    let root = make_temp_dir("mcp_real_transitive_broken");
+    let leaf = root.join("leaf.fdn");
+    let mid = root.join("mid.fdn");
+    let entry = root.join("main.fdn");
+    // Distinct line positions: leaf error on line 6, entry usage on line 3 (entry has 4 lines).
+    std::fs::write(
+        &leaf,
+        "# 1\n# 2\n# 3\n# 4\n# 5\nvar leaf_val oftype integer = \"bad\"\n",
+    )
+    .unwrap();
+    std::fs::write(&mid, "export use \"./leaf.fdn\"\n").unwrap();
+    std::fs::write(
+        &entry,
+        "use \"./mid.fdn\"\naction main {\n    print(leaf_val)\n}\n",
+    )
+    .unwrap();
+
+    let (check_ok, check_codes) = run_real_check_codes(&fidan, &entry);
+    assert!(!check_ok);
+    assert!(check_codes.contains("E0201"));
+
+    let response = run_mcp_request(
+        &[("FIDAN_EXE", fidan.display().to_string())],
+        json!({
+            "jsonrpc": "2.0",
+            "id": 22,
+            "method": "tools/call",
+            "params": {
+                "name": "get_diagnostics",
+                "arguments": { "file": entry }
+            }
+        }),
+    );
+
+    assert_eq!(response["result"]["isError"], false);
+    let diagnostics = response["result"]["structuredContent"]
+        .as_array()
+        .expect("structured diagnostics array");
+    let mcp_codes: std::collections::BTreeSet<String> = diagnostics
+        .iter()
+        .filter_map(|d| d["code"].as_str().map(str::to_string))
+        .collect();
+    assert_eq!(mcp_codes, check_codes);
+
+    let leaf_diag = diagnostics
+        .iter()
+        .find(|d| d["code"] == "E0201")
+        .expect("expected transitive E0201");
+    assert_eq!(leaf_diag["line"], 6);
+    assert!(same_path(
+        Path::new(leaf_diag["file"].as_str().expect("leaf file")),
+        &leaf
+    ));
+
+    let entry_diag = diagnostics
+        .iter()
+        .find(|d| d["code"] == "E0101")
+        .expect("expected downstream E0101");
+    assert_eq!(entry_diag["line"], 3);
+    assert!(same_path(
+        Path::new(entry_diag["file"].as_str().expect("entry file")),
+        &entry
+    ));
+
+    std::fs::remove_dir_all(&root).ok();
+}
+
+#[test]
+fn mcp_get_diagnostics_real_compiler_import_cycle_matches_check_codes() {
+    let fidan = real_fidan_exe();
+    let root = make_temp_dir("mcp_real_import_cycle");
+    let a = root.join("a.fdn");
+    let b = root.join("b.fdn");
+    std::fs::write(&a, "use \"./b.fdn\"\naction main {}\n").unwrap();
+    std::fs::write(&b, "use \"./a.fdn\"\naction helper {}\n").unwrap();
+
+    let (check_ok, check_codes) = run_real_check_codes(&fidan, &a);
+    assert!(!check_ok);
+    assert!(check_codes.contains("E0106"));
+
+    let response = run_mcp_request(
+        &[("FIDAN_EXE", fidan.display().to_string())],
+        json!({
+            "jsonrpc": "2.0",
+            "id": 23,
+            "method": "tools/call",
+            "params": {
+                "name": "get_diagnostics",
+                "arguments": { "file": a }
+            }
+        }),
+    );
+
+    assert_eq!(response["result"]["isError"], false);
+    let diagnostics = response["result"]["structuredContent"]
+        .as_array()
+        .expect("structured diagnostics array");
+    let mcp_codes: std::collections::BTreeSet<String> = diagnostics
+        .iter()
+        .filter_map(|d| d["code"].as_str().map(str::to_string))
+        .collect();
+    assert_eq!(mcp_codes, check_codes);
+
+    std::fs::remove_dir_all(&root).ok();
+}
+
+#[test]
+fn mcp_get_diagnostics_real_compiler_selected_range_retains_imported_error() {
+    let fidan = real_fidan_exe();
+    let root = make_temp_dir("mcp_real_selected_range");
+    let dep = root.join("dep.fdn");
+    let entry = root.join("main.fdn");
+    std::fs::write(
+        &dep,
+        "# 1\n# 2\n# 3\n# 4\nvar broken oftype integer = \"bad\"\n",
+    )
+    .unwrap();
+    std::fs::write(
+        &entry,
+        "use \"./dep.fdn\"\nvar ok = 1\nprint(ok)\naction other {\n    print(missing_local)\n}\n",
+    )
+    .unwrap();
+
+    let response = run_mcp_request(
+        &[("FIDAN_EXE", fidan.display().to_string())],
+        json!({
+            "jsonrpc": "2.0",
+            "id": 24,
+            "method": "tools/call",
+            "params": {
+                "name": "get_diagnostics",
+                "arguments": {
+                    "file": entry,
+                    "line_start": 2,
+                    "line_end": 3
+                }
+            }
+        }),
+    );
+
+    assert_eq!(response["result"]["isError"], false);
+    let diagnostics = response["result"]["structuredContent"]
+        .as_array()
+        .expect("structured diagnostics array");
+    assert!(
+        !diagnostics
+            .iter()
+            .any(|d| d["code"] == "E0101" && d["line"] == 5),
+        "entry diagnostic outside [2, 3] should be filtered out: {diagnostics:?}"
+    );
+    let imported = diagnostics
+        .iter()
+        .find(|d| d["code"] == "E0201")
+        .expect("imported E0201 should remain visible for selected range");
+    assert_eq!(imported["line"], 5);
+    assert!(same_path(
+        Path::new(imported["file"].as_str().expect("imported file")),
+        &dep
+    ));
+
+    std::fs::remove_dir_all(&root).ok();
 }
