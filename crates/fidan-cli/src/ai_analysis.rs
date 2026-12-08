@@ -701,24 +701,12 @@ fn collect_type_map_from_item(
                 kind: if *is_const { "const" } else { "var" }.to_string(),
             });
         }
-        Item::ActionDecl { params, body, .. } => {
-            // Parameters
+        Item::ActionDecl { params, body, .. } | Item::ExtensionAction { params, body, .. } => {
             for param in params {
                 bindings.push(AiTypedBinding {
                     name: parsed.interner.resolve(param.name).to_string(),
                     inferred_type: type_expr_name(&param.ty, &parsed.interner),
-                    line: 0, // params don't have their own span in the AST
-                    kind: "param".to_string(),
-                });
-            }
-            collect_type_map_from_stmts(body, parsed, bindings);
-        }
-        Item::ExtensionAction { params, body, .. } => {
-            for param in params {
-                bindings.push(AiTypedBinding {
-                    name: parsed.interner.resolve(param.name).to_string(),
-                    inferred_type: type_expr_name(&param.ty, &parsed.interner),
-                    line: 0,
+                    line: offset_line(&parsed.src, param.span.start as usize),
                     kind: "param".to_string(),
                 });
             }
@@ -2652,11 +2640,148 @@ object Runner {
 
         let x_param = bindings.iter().find(|b| b.name == "x" && b.kind == "param");
         assert!(x_param.is_some(), "param 'x' should appear in type map");
+        let x_param = x_param.unwrap();
         assert_eq!(
-            x_param.unwrap().inferred_type,
-            "integer",
+            x_param.inferred_type, "integer",
             "param x should be typed integer"
         );
+        assert_eq!(x_param.line, 4, "param x is on line 4 of SAMPLE");
+    }
+
+    #[test]
+    fn type_map_param_lines_regular_action_single_and_multiline() {
+        let src = "\
+action single_line with (certain a oftype integer, certain b oftype string) returns integer {
+    return a
+}
+
+action multiline with (
+    certain first oftype integer,
+    third oftype string,
+    optional second oftype integer = 2
+) returns integer {
+    return first + second
+}
+";
+        let path = write_temp(src);
+        let parsed = parse_file(&path).unwrap();
+        let bindings = build_type_map(&parsed);
+
+        let expected = [
+            ("a", "integer", 1),
+            ("b", "string", 1),
+            ("first", "integer", 6),
+            ("third", "string", 7),
+            ("second", "integer", 8),
+        ];
+        for (name, ty, expected_line) in expected {
+            let binding = bindings
+                .iter()
+                .find(|b| b.name == name && b.kind == "param")
+                .unwrap_or_else(|| panic!("missing param '{name}' in {bindings:?}"));
+            assert_eq!(binding.inferred_type, ty, "param '{name}' type");
+            assert_eq!(binding.line, expected_line, "param '{name}' line");
+        }
+    }
+
+    #[test]
+    fn type_map_param_lines_extension_action() {
+        let src = "\
+object Boxed {
+    var value oftype integer = 0
+}
+
+action scale extends Boxed with (
+    certain factor oftype integer,
+    offset oftype integer
+) returns integer {
+    return this.value * factor + offset
+}
+";
+        let path = write_temp(src);
+        let parsed = parse_file(&path).unwrap();
+        let bindings = build_type_map(&parsed);
+
+        let factor = bindings
+            .iter()
+            .find(|b| b.name == "factor" && b.kind == "param")
+            .expect("missing param 'factor'");
+        assert_eq!(factor.line, 6);
+
+        let offset = bindings
+            .iter()
+            .find(|b| b.name == "offset" && b.kind == "param")
+            .expect("missing param 'offset'");
+        assert_eq!(offset.line, 7);
+    }
+
+    #[test]
+    fn type_map_param_lines_object_methods() {
+        let src = "\
+object Calculator {
+    var total oftype integer = 0
+
+    new with (
+        certain initial oftype integer
+    ) {
+        this.total = initial
+    }
+
+    action add_many with (left oftype integer,
+        right oftype integer) returns integer {
+        return this.total + left + right
+    }
+}
+";
+        let path = write_temp(src);
+        let parsed = parse_file(&path).unwrap();
+        let bindings = build_type_map(&parsed);
+
+        let expected = [("initial", 5), ("left", 10), ("right", 11)];
+        for (name, expected_line) in expected {
+            let binding = bindings
+                .iter()
+                .find(|b| b.name == name && b.kind == "param")
+                .unwrap_or_else(|| panic!("missing param '{name}' in {bindings:?}"));
+            assert_eq!(binding.line, expected_line, "param '{name}' line");
+        }
+    }
+
+    #[test]
+    fn type_map_param_lines_mixed_and_crlf() {
+        let src = concat!(
+            "# leading comment\r\n",
+            "const var MODULE_CONST = 10\r\n",
+            "var module_var = 20\r\n",
+            "\r\n",
+            "action compute with (\r\n",
+            "    certain lhs oftype integer,\r\n",
+            "    certain rhs oftype integer\r\n",
+            ") returns integer {\r\n",
+            "    const var local_const = lhs + rhs\r\n",
+            "    var local_var = local_const + MODULE_CONST\r\n",
+            "    return local_var\r\n",
+            "}\r\n",
+        );
+        let path = write_temp(src);
+        let parsed = parse_file(&path).unwrap();
+        let bindings = build_type_map(&parsed);
+
+        let expected = [
+            ("MODULE_CONST", "const", 2),
+            ("module_var", "var", 3),
+            ("lhs", "param", 6),
+            ("rhs", "param", 7),
+            ("local_const", "const", 9),
+            ("local_var", "var", 10),
+        ];
+        for (name, kind, expected_line) in expected {
+            let binding = bindings
+                .iter()
+                .find(|b| b.name == name && b.kind == kind)
+                .unwrap_or_else(|| panic!("missing {kind} '{name}' in {bindings:?}"));
+            assert_eq!(binding.line, expected_line, "{kind} '{name}' line");
+        }
     }
 
     #[test]
