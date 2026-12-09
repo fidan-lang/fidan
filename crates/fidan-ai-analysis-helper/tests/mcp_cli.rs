@@ -661,6 +661,38 @@ fn mcp_apply_fix_preview_returns_unified_diff() {
     assert!(diff.contains("+    print(\"hello\")"));
 }
 
+fn infer_cargo_build_layout(helper_exe: &Path) -> (PathBuf, Option<String>, String) {
+    let profile_dir = helper_exe
+        .parent()
+        .expect("helper executable should have a parent dir");
+    let profile_name = profile_dir
+        .file_name()
+        .and_then(|name| name.to_str())
+        .expect("profile directory should have a UTF-8 name")
+        .to_string();
+    let parent = profile_dir
+        .parent()
+        .expect("profile directory should have a parent target dir");
+
+    let is_target_root =
+        |dir: &Path| dir.join(".rustc_info.json").is_file() || dir.join("CACHEDIR.TAG").is_file();
+
+    if is_target_root(parent) {
+        (parent.to_path_buf(), None, profile_name)
+    } else if let Some(grandparent) = parent.parent()
+        && is_target_root(grandparent)
+    {
+        let triple = parent
+            .file_name()
+            .and_then(|name| name.to_str())
+            .expect("target triple directory should have a UTF-8 name")
+            .to_string();
+        (grandparent.to_path_buf(), Some(triple), profile_name)
+    } else {
+        (parent.to_path_buf(), None, profile_name)
+    }
+}
+
 fn real_fidan_exe() -> PathBuf {
     static BIN: std::sync::OnceLock<PathBuf> = std::sync::OnceLock::new();
     BIN.get_or_init(|| {
@@ -670,30 +702,60 @@ fn real_fidan_exe() -> PathBuf {
             return PathBuf::from(path);
         }
         let helper_exe = PathBuf::from(env!("CARGO_BIN_EXE_fidan-ai-analysis-helper"));
-        let bin_name = if cfg!(windows) { "fidan.exe" } else { "fidan" };
-        let sibling = helper_exe
-            .parent()
-            .expect("helper executable should have a parent dir")
-            .join(bin_name);
-        if sibling.is_file() {
-            return sibling;
-        }
+        let (target_dir, target_triple, profile_name) = infer_cargo_build_layout(&helper_exe);
         let workspace_root = Path::new(env!("CARGO_MANIFEST_DIR"))
             .parent()
             .and_then(Path::parent)
             .expect("workspace root");
-        let status = Command::new(env!("CARGO"))
-            .args(["build", "--locked", "-p", "fidan-cli"])
-            .current_dir(workspace_root)
-            .status()
+
+        let mut cmd = Command::new(env!("CARGO"));
+        cmd.args([
+            "build",
+            "--locked",
+            "-p",
+            "fidan-cli",
+            "--bin",
+            "fidan",
+            "--message-format=json-render-diagnostics",
+        ])
+        .current_dir(workspace_root)
+        .arg("--target-dir")
+        .arg(&target_dir);
+        if let Some(triple) = target_triple {
+            cmd.arg("--target").arg(triple);
+        }
+        match profile_name.as_str() {
+            "debug" => {}
+            "release" => {
+                cmd.arg("--release");
+            }
+            other => {
+                cmd.arg("--profile").arg(other);
+            }
+        }
+
+        let output = cmd
+            .output()
             .expect("build fidan-cli binary for real-compiler MCP test");
-        assert!(status.success(), "cargo build -p fidan-cli failed");
         assert!(
-            sibling.is_file(),
-            "expected built fidan binary at {}",
-            sibling.display()
+            output.status.success(),
+            "cargo build -p fidan-cli failed:\n{}",
+            String::from_utf8_lossy(&output.stderr)
         );
-        sibling
+
+        let built_exe = String::from_utf8_lossy(&output.stdout)
+            .lines()
+            .filter_map(|line| serde_json::from_str::<Value>(line).ok())
+            .filter(|msg| msg["reason"] == "compiler-artifact")
+            .find(|msg| msg["target"]["name"] == "fidan")
+            .and_then(|msg| msg["executable"].as_str().map(PathBuf::from))
+            .expect("cargo build did not report a `fidan` binary executable");
+        assert!(
+            built_exe.is_file(),
+            "expected built fidan binary at {}",
+            built_exe.display()
+        );
+        built_exe
     })
     .clone()
 }
