@@ -78,6 +78,7 @@ pub fn run_fix(
         api_key.as_deref(),
         &system_prompt,
         &user_prompt,
+        file,
         source,
         diagnostics,
     )?;
@@ -132,6 +133,7 @@ fn request_validated_fix_payload(
     api_key: Option<&str>,
     system_prompt: &str,
     user_prompt: &str,
+    target_file: &Path,
     source: &str,
     diagnostics: &[AiDiagnosticSummary],
 ) -> Result<FixPayload> {
@@ -139,7 +141,7 @@ fn request_validated_fix_payload(
     let first_attempt = parse_fix_payload(&raw)
         .context("model response was not valid fix JSON")
         .and_then(|payload| {
-            validate_fix_payload(source, diagnostics, &payload)?;
+            validate_fix_payload(target_file, source, diagnostics, &payload)?;
             Ok(payload)
         });
     match first_attempt {
@@ -150,7 +152,7 @@ fn request_validated_fix_payload(
             let retry_attempt = parse_fix_payload(&retry_raw)
                 .context("model retry response was not valid fix JSON")
                 .and_then(|payload| {
-                    validate_fix_payload(source, diagnostics, &payload)?;
+                    validate_fix_payload(target_file, source, diagnostics, &payload)?;
                     Ok(payload)
                 });
             if let Err(retry_error) = retry_attempt {
@@ -202,6 +204,58 @@ fn build_fix_system_prompt(config: &Config, mode: AiFixMode) -> String {
     }
 }
 
+pub fn diagnostic_belongs_to_target(target_file: &Path, diag: &AiDiagnosticSummary) -> bool {
+    let Some(diag_file) = diag.file.as_deref() else {
+        // Legacy protocol-1 payloads omit `file`; fall back to the requested entry file.
+        return true;
+    };
+    if diag_file == target_file {
+        return true;
+    }
+    match (diag_file.canonicalize(), target_file.canonicalize()) {
+        (Ok(left), Ok(right)) => left == right,
+        _ => false,
+    }
+}
+
+fn format_fix_diagnostic(target_file: &Path, diag: &AiDiagnosticSummary) -> String {
+    if diagnostic_belongs_to_target(target_file, diag) {
+        format!(
+            "  line {}: {} {} — {}",
+            diag.line, diag.severity, diag.code, diag.message
+        )
+    } else {
+        let file_display = diag
+            .file
+            .as_deref()
+            .map(|p| p.display().to_string())
+            .unwrap_or_else(|| target_file.display().to_string());
+        format!(
+            "  imported file `{}` (not editable here), line {}: {} {} — {}",
+            file_display, diag.line, diag.severity, diag.code, diag.message
+        )
+    }
+}
+
+fn format_explain_diagnostic(target_file: &Path, diag: &AiDiagnosticSummary) -> String {
+    if diagnostic_belongs_to_target(target_file, diag) {
+        format!(
+            "{} {} at line {}: {}",
+            diag.severity, diag.code, diag.line, diag.message
+        )
+    } else {
+        let file_display = diag
+            .file
+            .as_deref()
+            .map(|p| p.display().to_string())
+            .unwrap_or_else(|| target_file.display().to_string());
+        format!(
+            "{} {} in imported file `{}` at line {}: {}",
+            diag.severity, diag.code, file_display, diag.line, diag.message
+        )
+    }
+}
+
 fn build_fix_user_prompt(
     file: &Path,
     source: &str,
@@ -224,12 +278,7 @@ fn build_fix_user_prompt(
                     } else {
                         diagnostics
                             .iter()
-                            .map(|d| {
-                                format!(
-                                    "  line {}: {} {} — {}",
-                                    d.line, d.severity, d.code, d.message
-                                )
-                            })
+                            .map(|d| format_fix_diagnostic(file, d))
                             .collect::<Vec<_>>()
                             .join("\n")
                     },
@@ -314,12 +363,7 @@ fn build_fix_user_prompt(
     } else {
         diagnostics
             .iter()
-            .map(|d| {
-                format!(
-                    "  line {}: {} {} — {}",
-                    d.line, d.severity, d.code, d.message
-                )
-            })
+            .map(|d| format_fix_diagnostic(file, d))
             .collect::<Vec<_>>()
             .join("\n")
     };
@@ -449,6 +493,7 @@ fn validate_explanation_payload(payload: &ExplanationPayload) -> Result<()> {
 }
 
 fn validate_fix_payload(
+    target_file: &Path,
     source: &str,
     diagnostics: &[AiDiagnosticSummary],
     payload: &FixPayload,
@@ -456,10 +501,10 @@ fn validate_fix_payload(
     let mut errors = Vec::new();
     let mut real_hunk_count = 0usize;
 
-    if diagnostics
-        .iter()
-        .any(|diag| diag.severity.eq_ignore_ascii_case("error"))
-        && payload.hunks.is_empty()
+    if diagnostics.iter().any(|diag| {
+        diagnostic_belongs_to_target(target_file, diag)
+            && diag.severity.eq_ignore_ascii_case("error")
+    }) && payload.hunks.is_empty()
     {
         errors.push(
             "payload contains no fix hunks even though compiler errors still need to be resolved"
@@ -810,12 +855,7 @@ fn render_explain_context_sections(context: &AiExplainContext) -> RenderedExplai
     let diagnostics = context
         .diagnostics
         .iter()
-        .map(|diag| {
-            format!(
-                "{} {} at line {}: {}",
-                diag.severity, diag.code, diag.line, diag.message
-            )
-        })
+        .map(|diag| format_explain_diagnostic(&context.file, diag))
         .collect::<Vec<_>>()
         .join("\n");
 
@@ -1279,6 +1319,7 @@ mod tests {
                     detail: Some("list literal".to_string()),
                 }],
                 diagnostics: vec![AiDiagnosticSummary {
+                    file: None,
                     severity: "warning".to_string(),
                     code: "W1001".to_string(),
                     message: "possible bounds issue".to_string(),
@@ -1307,6 +1348,7 @@ mod tests {
             Path::new("sample.fdn"),
             "action main {\n    var total set values[0] + values[1]\n}\n",
             &[AiDiagnosticSummary {
+                file: None,
                 severity: "warning".to_string(),
                 code: "W1001".to_string(),
                 message: "possible bounds issue".to_string(),
@@ -1348,6 +1390,7 @@ mod tests {
                     detail: Some("list literal".to_string()),
                 }],
                 diagnostics: vec![AiDiagnosticSummary {
+                    file: None,
                     severity: "warning".to_string(),
                     code: "W1001".to_string(),
                     message: "possible bounds issue".to_string(),
@@ -1404,8 +1447,10 @@ mod tests {
         };
 
         let err = validate_fix_payload(
+            Path::new("sample.fdn"),
             "action main {\n    var result = greet(\"World\")\n    print(compute(result))\n}\n",
             &[AiDiagnosticSummary {
+                file: None,
                 severity: "error".to_string(),
                 code: "E0101".to_string(),
                 message: "undefined name `compute`".to_string(),
@@ -1428,8 +1473,10 @@ mod tests {
         };
 
         let err = validate_fix_payload(
+            Path::new("sample.fdn"),
             "action main {\n    print(compute(result))\n}\n",
             &[AiDiagnosticSummary {
+                file: None,
                 severity: "error".to_string(),
                 code: "E0101".to_string(),
                 message: "undefined name `compute`".to_string(),
@@ -1440,6 +1487,95 @@ mod tests {
         .expect_err("empty payload should be rejected while errors remain");
 
         assert!(err.to_string().contains("contains no fix hunks"));
+    }
+
+    #[test]
+    fn validate_fix_payload_allows_empty_hunks_when_only_imported_errors_exist() {
+        let payload = FixPayload {
+            summary: "The error is in the imported module, not this file.".to_string(),
+            hunks: vec![],
+        };
+
+        validate_fix_payload(
+            Path::new("main.fdn"),
+            "use \"./dep.fdn\"\naction main {}\n",
+            &[AiDiagnosticSummary {
+                file: Some(PathBuf::from("dep.fdn")),
+                severity: "error".to_string(),
+                code: "E0201".to_string(),
+                message: "type mismatch: expected `integer`, found `string`".to_string(),
+                line: 5,
+            }],
+            &payload,
+        )
+        .expect("empty hunks should be allowed when errors belong only to imported files");
+    }
+
+    #[test]
+    fn prompt_rendering_identifies_imported_diagnostics_distinctly_from_entry_file() {
+        let imported_diag = AiDiagnosticSummary {
+            file: Some(PathBuf::from("dep.fdn")),
+            severity: "error".to_string(),
+            code: "E0201".to_string(),
+            message: "type mismatch: expected `integer`, found `string`".to_string(),
+            line: 7,
+        };
+        let legacy_diag = AiDiagnosticSummary {
+            file: None,
+            severity: "warning".to_string(),
+            code: "W1001".to_string(),
+            message: "entry warning".to_string(),
+            line: 2,
+        };
+
+        let fix_prompt = build_fix_user_prompt(
+            Path::new("main.fdn"),
+            "use \"./dep.fdn\"\naction main {}\n",
+            &[imported_diag.clone(), legacy_diag.clone()],
+            None,
+            AiFixMode::Diagnostics,
+            None,
+        );
+        assert!(fix_prompt.contains(
+            "imported file `dep.fdn` (not editable here), line 7: error E0201 — type mismatch"
+        ));
+        assert!(fix_prompt.contains("  line 2: warning W1001 — entry warning"));
+
+        let improve_prompt = build_fix_user_prompt(
+            Path::new("main.fdn"),
+            "use \"./dep.fdn\"\naction main {}\n",
+            &[imported_diag.clone(), legacy_diag.clone()],
+            None,
+            AiFixMode::Improve,
+            None,
+        );
+        assert!(improve_prompt.contains(
+            "imported file `dep.fdn` (not editable here), line 7: error E0201 — type mismatch"
+        ));
+        assert!(improve_prompt.contains("  line 2: warning W1001 — entry warning"));
+
+        let explain_prompt = build_user_prompt(
+            &AiExplainContext {
+                file: PathBuf::from("main.fdn"),
+                line_start: 1,
+                line_end: 2,
+                total_lines: 2,
+                selected_source: "use \"./dep.fdn\"\naction main {}".to_string(),
+                deterministic_lines: vec![],
+                module_outline: vec![],
+                dependencies: vec![],
+                related_symbols: vec![],
+                diagnostics: vec![imported_diag, legacy_diag],
+                call_graph: vec![],
+                type_map: vec![],
+                runtime_trace: None,
+            },
+            None,
+        );
+        assert!(explain_prompt.contains(
+            "error E0201 in imported file `dep.fdn` at line 7: type mismatch: expected `integer`, found `string`"
+        ));
+        assert!(explain_prompt.contains("warning W1001 at line 2: entry warning"));
     }
 
     #[test]
@@ -1456,8 +1592,10 @@ mod tests {
         };
 
         validate_fix_payload(
+            Path::new("sample.fdn"),
             "action main {\n    first()\n    second()\n}\n",
             &[AiDiagnosticSummary {
+                file: None,
                 severity: "error".to_string(),
                 code: "E0101".to_string(),
                 message: "undefined name `inserted`".to_string(),
@@ -1482,8 +1620,10 @@ mod tests {
         };
 
         validate_fix_payload(
+            Path::new("sample.fdn"),
             "action main {\n    print(1)\n}\nmain()\n",
             &[AiDiagnosticSummary {
+                file: None,
                 severity: "error".to_string(),
                 code: "E0101".to_string(),
                 message: "undefined name `helper`".to_string(),
@@ -1508,8 +1648,10 @@ mod tests {
         };
 
         let err = validate_fix_payload(
+            Path::new("sample.fdn"),
             "action main {\n    alpha()\n    beta()\n    gamma()\n}\n",
             &[AiDiagnosticSummary {
+                file: None,
                 severity: "error".to_string(),
                 code: "E0101".to_string(),
                 message: "undefined name `delta`".to_string(),

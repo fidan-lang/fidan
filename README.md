@@ -866,7 +866,7 @@ AI-native in Fidan means giving AI development tools structured compiler informa
 The deterministic analysis path can produce structured context for a file or line range:
 
 - selected source text
-- diagnostics and stable diagnostic codes
+- diagnostics and stable diagnostic codes (including import resolution and diagnostics from reached imported modules, with each diagnostic retaining its source file and line)
 - inferred types
 - reads and writes
 - line-level risk notes such as possible division by zero or out-of-bounds access
@@ -876,7 +876,7 @@ The deterministic analysis path can produce structured context for a file or lin
 - type map
 - static execution trace
 
-These analyses describe source structure and compiler-inferred information. Static traces walk source statements and provide value hints; they do not record an actual execution. Types can remain unknown, and source-level call graphs do not establish complete runtime call coverage.
+These analyses describe source structure and compiler-inferred information. Static traces walk source statements and provide value hints; they do not record an actual execution. Types can remain unknown, and source-level call graphs do not establish complete runtime call coverage. When analyzing a selected line range, entry-file diagnostics are filtered to that range while dependency diagnostics from the reached import graph can still appear alongside it with their own file and line coordinates; displaying imported filenames in AI prompts requires the updated `ai-analysis` helper (legacy payloads without a diagnostic `file` field fall back to the requested entry file).
 
 That context feeds the optional AI analysis toolchain used by `explain --ai`, `fix --ai`, `fix --improve`, and editor commands.
 

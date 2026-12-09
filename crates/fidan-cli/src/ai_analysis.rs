@@ -101,8 +101,11 @@ struct ParsedFile {
     file: PathBuf,
     src: String,
     lines: Vec<String>,
+    source_map: Arc<SourceMap>,
+    entry_file_id: fidan_source::FileId,
     interner: Arc<SymbolInterner>,
     module: fidan_ast::Module,
+    imported_diagnostics: Vec<fidan_diagnostics::Diagnostic>,
     typed: fidan_typeck::TypedModule,
 }
 
@@ -128,11 +131,33 @@ fn parse_source(file: &Path, src: String) -> Result<ParsedFile> {
     if !parse_diags.is_empty() {
         bail!("parse errors prevent ai-analysis");
     }
+    let base_dir = file
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    let imported = fidan_diagnostics::logging::phase("analysis_imports", || {
+        fidan_driver::load_imported_hirs(
+            &module,
+            &interner,
+            base_dir,
+            &source_map,
+            Some(file),
+            &|path| std::fs::read_to_string(path),
+        )
+    });
     let typed = fidan_diagnostics::logging::phase("analysis_typecheck", || {
-        fidan_typeck::typecheck_full(&module, Arc::clone(&interner))
+        let mut tc = fidan_typeck::TypeChecker::new(Arc::clone(&interner), f.id);
+        for (hir, filter, expose_tc) in &imported.modules {
+            if *expose_tc {
+                fidan_driver::pre_register_hir_into_tc(&mut tc, hir, filter.as_ref(), &interner);
+            }
+        }
+        tc.check_module(&module);
+        tc.finish_typed()
     });
     fidan_diagnostics::tracing::debug!(
         items = module.items.len(),
+        imported_diagnostics = imported.diagnostics.len(),
         diagnostics = typed.diagnostics.len(),
         "source analysis completed"
     );
@@ -140,8 +165,11 @@ fn parse_source(file: &Path, src: String) -> Result<ParsedFile> {
         file: file.to_path_buf(),
         src: src.clone(),
         lines: src.lines().map(str::to_string).collect(),
+        source_map,
+        entry_file_id: f.id,
         interner,
         module,
+        imported_diagnostics: imported.diagnostics,
         typed,
     })
 }
@@ -192,17 +220,30 @@ fn build_explain_context(
     let module_outline = build_outline(&parsed);
     let dependencies = build_dependencies(&parsed.module, &parsed.interner);
     let diagnostics = parsed
-        .typed
-        .diagnostics
+        .imported_diagnostics
         .iter()
+        .chain(parsed.typed.diagnostics.iter())
         .filter_map(|diag| {
-            let line = offset_line(&parsed.src, diag.span.start as usize);
-            (line >= line_start && line <= line_end).then(|| AiDiagnosticSummary {
-                severity: diag.severity.to_string(),
-                code: diag.code.clone(),
-                message: diag.message.clone(),
-                line,
-            })
+            let source_file = parsed.source_map.get(diag.span.file);
+            let (line, _) = source_file.line_col(diag.span.start);
+            let line = line as usize;
+            if diag.span.file == parsed.entry_file_id {
+                (line >= line_start && line <= line_end).then(|| AiDiagnosticSummary {
+                    file: Some(parsed.file.clone()),
+                    severity: diag.severity.to_string(),
+                    code: diag.code.clone(),
+                    message: diag.message.clone(),
+                    line,
+                })
+            } else {
+                Some(AiDiagnosticSummary {
+                    file: Some(PathBuf::from(source_file.name.as_ref())),
+                    severity: diag.severity.to_string(),
+                    code: diag.code.clone(),
+                    message: diag.message.clone(),
+                    line,
+                })
+            }
         })
         .collect::<Vec<_>>();
 
@@ -2790,5 +2831,273 @@ object Runner {
             unique_count,
             "module_outline must not contain duplicate entries (double build_outline bug)"
         );
+    }
+
+    fn make_temp_project_dir(label: &str) -> PathBuf {
+        let n = COUNTER.fetch_add(1, Ordering::Relaxed);
+        let dir = std::env::temp_dir().join(format!(
+            "fidan_ai_import_test_{label}_{}_{n}",
+            std::process::id()
+        ));
+        std::fs::create_dir_all(&dir).expect("create temp project dir");
+        dir
+    }
+
+    fn same_path(left: &Path, right: &Path) -> bool {
+        left == right
+            || match (left.canonicalize(), right.canonicalize()) {
+                (Ok(a), Ok(b)) => a == b,
+                _ => false,
+            }
+    }
+
+    #[test]
+    fn explain_context_reports_missing_import_diagnostic() {
+        let dir = make_temp_project_dir("missing_import");
+        let entry = dir.join("case.fdn");
+        std::fs::write(&entry, "use \"./does-not-exist.fdn\"\n").unwrap();
+
+        let ctx = analyze_explain_context(&entry, None, None).unwrap();
+        assert!(
+            ctx.diagnostics.iter().any(|d| d.code == "E0106"
+                && d.line == 1
+                && d.file.as_deref().is_some_and(|f| same_path(f, &entry))),
+            "expected E0106 at entry line 1, got: {:?}",
+            ctx.diagnostics
+        );
+
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn explain_context_valid_import_has_no_false_undefined_name() {
+        let dir = make_temp_project_dir("valid_import");
+        let dep = dir.join("dep.fdn");
+        let entry = dir.join("main.fdn");
+        std::fs::write(&dep, "var value oftype integer = 42\n").unwrap();
+        std::fs::write(
+            &entry,
+            "use \"./dep.fdn\"\naction main {\n    print(value)\n}\nmain()\n",
+        )
+        .unwrap();
+
+        let ctx = analyze_explain_context(&entry, None, None).unwrap();
+        assert!(
+            ctx.diagnostics.is_empty(),
+            "valid import should not produce diagnostics, got: {:?}",
+            ctx.diagnostics
+        );
+
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn explain_context_preserves_imported_file_identity_and_distinct_line_numbers() {
+        let dir = make_temp_project_dir("imported_type_error");
+        let dep = dir.join("dep.fdn");
+        let entry = dir.join("main.fdn");
+        // Place the imported type error on line 6 while the entry file has only 4 lines
+        // and uses `value` on line 3, so accidental relabeling is caught immediately.
+        std::fs::write(
+            &dep,
+            "# line 1\n# line 2\n# line 3\n# line 4\n# line 5\nvar value oftype integer = \"bad\"\n",
+        )
+        .unwrap();
+        std::fs::write(
+            &entry,
+            "use \"./dep.fdn\"\naction main {\n    print(value)\n}\n",
+        )
+        .unwrap();
+
+        let ctx = analyze_explain_context(&entry, None, None).unwrap();
+        let imported_err = ctx
+            .diagnostics
+            .iter()
+            .find(|d| d.code == "E0201")
+            .expect("expected imported E0201 diagnostic");
+        assert_eq!(imported_err.line, 6);
+        assert!(
+            imported_err
+                .file
+                .as_deref()
+                .is_some_and(|f| same_path(f, &dep)),
+            "expected E0201 file to be dep.fdn, got: {:?}",
+            imported_err.file
+        );
+
+        let entry_err = ctx
+            .diagnostics
+            .iter()
+            .find(|d| d.code == "E0101")
+            .expect("expected downstream E0101 in entry file");
+        assert_eq!(entry_err.line, 3);
+        assert!(
+            entry_err
+                .file
+                .as_deref()
+                .is_some_and(|f| same_path(f, &entry)),
+            "expected E0101 file to be main.fdn, got: {:?}",
+            entry_err.file
+        );
+
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn explain_context_reports_transitively_broken_import() {
+        let dir = make_temp_project_dir("transitive_broken");
+        let leaf = dir.join("leaf.fdn");
+        let mid = dir.join("mid.fdn");
+        let entry = dir.join("main.fdn");
+        std::fs::write(
+            &leaf,
+            "# 1\n# 2\n# 3\nvar leaf_val oftype integer = \"oops\"\n",
+        )
+        .unwrap();
+        std::fs::write(&mid, "export use \"./leaf.fdn\"\n").unwrap();
+        std::fs::write(
+            &entry,
+            "use \"./mid.fdn\"\naction main {\n    print(leaf_val)\n}\n",
+        )
+        .unwrap();
+
+        let ctx = analyze_explain_context(&entry, None, None).unwrap();
+        let leaf_err = ctx
+            .diagnostics
+            .iter()
+            .find(|d| d.code == "E0201")
+            .expect("expected transitive E0201 diagnostic");
+        assert_eq!(leaf_err.line, 4);
+        assert!(
+            leaf_err
+                .file
+                .as_deref()
+                .is_some_and(|f| same_path(f, &leaf)),
+            "expected E0201 file to be leaf.fdn, got: {:?}",
+            leaf_err.file
+        );
+
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn explain_context_reports_import_cycle() {
+        let dir = make_temp_project_dir("import_cycle");
+        let a = dir.join("a.fdn");
+        let b = dir.join("b.fdn");
+        std::fs::write(&a, "use \"./b.fdn\"\naction main {}\n").unwrap();
+        std::fs::write(&b, "use \"./a.fdn\"\naction helper {}\n").unwrap();
+
+        let ctx = analyze_explain_context(&a, None, None).unwrap();
+        assert!(
+            ctx.diagnostics.iter().any(|d| d.code == "E0106"),
+            "expected E0106 for import cycle, got: {:?}",
+            ctx.diagnostics
+        );
+
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn explain_context_range_filters_entry_but_retains_imported_diagnostics() {
+        let dir = make_temp_project_dir("selected_range");
+        let dep = dir.join("dep.fdn");
+        let entry = dir.join("main.fdn");
+        std::fs::write(
+            &dep,
+            "# 1\n# 2\n# 3\n# 4\nvar broken oftype integer = \"bad\"\n",
+        )
+        .unwrap();
+        std::fs::write(
+            &entry,
+            "use \"./dep.fdn\"\nvar ok = 1\nprint(ok)\naction other {\n    print(missing_local)\n}\n",
+        )
+        .unwrap();
+
+        let ctx = analyze_explain_context(&entry, Some(2), Some(3)).unwrap();
+        assert_eq!(ctx.line_start, 2);
+        assert_eq!(ctx.line_end, 3);
+        assert_eq!(ctx.selected_source, "var ok = 1\nprint(ok)");
+        assert!(
+            ctx.deterministic_lines
+                .iter()
+                .all(|line| line.line >= 2 && line.line <= 3),
+            "deterministic_lines must stay scoped to [2, 3]: {:?}",
+            ctx.deterministic_lines
+        );
+        assert!(
+            !ctx.diagnostics
+                .iter()
+                .any(|d| d.code == "E0101" && d.line == 5),
+            "out-of-range entry diagnostic should be filtered out: {:?}",
+            ctx.diagnostics
+        );
+        let imported_err = ctx
+            .diagnostics
+            .iter()
+            .find(|d| d.code == "E0201")
+            .expect("imported E0201 should be retained regardless of entry line range");
+        assert_eq!(imported_err.line, 5);
+        assert!(
+            imported_err
+                .file
+                .as_deref()
+                .is_some_and(|f| same_path(f, &dep)),
+            "expected imported E0201 file to be dep.fdn, got: {:?}",
+            imported_err.file
+        );
+
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn explain_context_from_source_uses_in_memory_entry_without_rereading_disk() {
+        let dir = make_temp_project_dir("in_memory_entry");
+        let dep = dir.join("dep.fdn");
+        let entry = dir.join("main.fdn");
+        std::fs::write(&dep, "var imported_ok oftype integer = 10\n").unwrap();
+        std::fs::write(&entry, "print(disk_only_undefined_symbol)\n").unwrap();
+
+        let in_memory = "use \"./dep.fdn\"\naction main {\n    print(imported_ok)\n}\nmain()\n";
+        let ctx = analyze_explain_context_from_source(&entry, in_memory, None, None).unwrap();
+        assert!(
+            ctx.diagnostics.is_empty(),
+            "in-memory entry source should be analyzed without rereading disk: {:?}",
+            ctx.diagnostics
+        );
+
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn explain_context_retains_imported_warnings() {
+        let dir = make_temp_project_dir("imported_warning");
+        let dep = dir.join("dep.fdn");
+        let entry = dir.join("main.fdn");
+        std::fs::write(
+            &dep,
+            "use std.io\nuse std.io\nvar value oftype integer = 42\n",
+        )
+        .unwrap();
+        std::fs::write(
+            &entry,
+            "use \"./dep.fdn\"\naction main {\n    print(value)\n}\nmain()\n",
+        )
+        .unwrap();
+
+        let ctx = analyze_explain_context(&entry, None, None).unwrap();
+        let warning = ctx
+            .diagnostics
+            .iter()
+            .find(|d| d.code == "W1007" && d.severity == "warning")
+            .expect("expected imported warning W1007 to be preserved");
+        assert_eq!(warning.line, 2);
+        assert!(
+            warning.file.as_deref().is_some_and(|f| same_path(f, &dep)),
+            "expected W1007 file to be dep.fdn, got: {:?}",
+            warning.file
+        );
+
+        std::fs::remove_dir_all(&dir).ok();
     }
 }
