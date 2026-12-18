@@ -15,6 +15,25 @@ import yaml
 REPO = Path(__file__).resolve().parents[2]
 
 class ExecutableInputTests(unittest.TestCase):
+    def test_auto_assign_only_writes_for_issues_and_same_repository_pull_requests(self):
+        workflow = REPO / ".github/workflows/auto-assign.yaml"
+        document = yaml.load(workflow.read_text(encoding="utf-8"), Loader=yaml.BaseLoader)
+        self.assertEqual(document["on"], {
+            "issues": {"types": ["opened"]},
+            "pull_request": {"types": ["opened"]},
+        })
+        job, = document["jobs"].values()
+        self.assertEqual(
+            job.get("if"),
+            "github.event_name == 'issues' || "
+            "(github.event.pull_request.head.repo.id == github.event.repository.id && "
+            "github.actor != 'dependabot[bot]')",
+        )
+        self.assertEqual(job["permissions"], {"issues": "write", "pull-requests": "write"})
+        step, = job["steps"]
+        self.assertRegex(step["uses"], r"^pozil/auto-assign-issue@[0-9a-f]{40}$")
+        self.assertNotIn("run", step)
+
     def test_regular_ci_runs_the_actual_cranelift_sweep_on_intel_macos(self):
         document = yaml.safe_load((REPO / ".github/workflows/ci.yaml").read_text(encoding="utf-8"))
         job = document["jobs"]["test"]
