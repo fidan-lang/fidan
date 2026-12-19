@@ -2,27 +2,35 @@ name: Auto Assign
 on:
   issues:
     types: [opened]
-  pull_request:
+  # This workflow writes metadata using the base repository's token.
+  pull_request_target:
     types: [opened]
 
-env:
-  FORCE_JAVASCRIPT_ACTIONS_TO_NODE24: true
+permissions: {}
 
 jobs:
   run:
-    # Fork and Dependabot pull requests receive a read-only token.
-    if: >-
-      github.event_name == 'issues' ||
-      (github.event.pull_request.head.repo.id == github.event.repository.id &&
-      github.actor != 'dependabot[bot]')
     runs-on: ubuntu-latest
     permissions:
       issues: write
-      pull-requests: write
     steps:
-      - name: "Auto-assign issue"
-        uses: pozil/auto-assign-issue@7bf9d82c77d45976224660b873fc83e60576c5aa # v2
-        with:
-          repo-token: ${{ secrets.GITHUB_TOKEN }}
-          assignees: AppSolves
-          numOfAssignee: 1
+      - name: Assign maintainer
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          ITEM_NUMBER: ${{ github.event.issue.number || github.event.pull_request.number }}
+          ASSIGNEE: AppSolves
+        # Keep this job metadata-only. Never check out or execute PR code here.
+        run: |
+          if ! [[ "$ITEM_NUMBER" =~ ^[1-9][0-9]*$ ]]; then
+            echo 'Expected a positive issue or pull request number.' >&2
+            exit 1
+          fi
+          assignees=$(gh api --method POST \
+            "repos/${GITHUB_REPOSITORY}/issues/${ITEM_NUMBER}/assignees" \
+            --field "assignees[]=${ASSIGNEE}" \
+            --jq '.assignees[].login')
+          if ! grep -Fxiq -- "$ASSIGNEE" <<< "$assignees"; then
+            echo 'GitHub did not add the configured assignee.' >&2
+            exit 1
+          fi
