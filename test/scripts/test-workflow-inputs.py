@@ -15,6 +15,66 @@ import yaml
 REPO = Path(__file__).resolve().parents[2]
 
 class ExecutableInputTests(unittest.TestCase):
+    def test_auto_assign_runs_as_metadata_only_for_issues_and_fork_pull_requests(self):
+        workflow = REPO / ".github/workflows/auto-assign.yaml"
+        document = yaml.load(workflow.read_text(encoding="utf-8"), Loader=yaml.BaseLoader)
+        self.assertEqual(document["on"], {
+            "issues": {"types": ["opened"]},
+            "pull_request_target": {"types": ["opened"]},
+        })
+        self.assertEqual(document["permissions"], {})
+        job, = document["jobs"].values()
+        self.assertNotIn("if", job)
+        self.assertNotIn("uses", job)
+        self.assertEqual(job["permissions"], {"issues": "write"})
+        step, = job["steps"]
+        self.assertNotIn("uses", step)
+        self.assertEqual(step["env"], {
+            "GH_TOKEN": "${{ github.token }}",
+            "ITEM_NUMBER": "${{ github.event.issue.number || github.event.pull_request.number }}",
+            "ASSIGNEE": "AppSolves",
+        })
+        self.assertNotIn("${{", step["run"])
+
+        bash = shutil.which("bash")
+        self.assertIsNotNone(bash, "Bash required to test the metadata step")
+        stub = (
+            'gh() { printf "%s\\n" "$@" >&2; '
+            'printf "%s\\n" "$RETURNED_ASSIGNEES"; return "$API_EXIT"; }\n'
+        )
+        for number, returned, api_exit, succeeds in (
+            ("29", "AppSolves", 0, True),
+            ("30", "appsolves", 0, True),
+            ("31", "another-user", 0, False),
+            ("32", "", 1, False),
+            ("0", "AppSolves", 0, False),
+            ("not-a-number", "AppSolves", 0, False),
+        ):
+            with self.subTest(number=number, returned=returned):
+                result = subprocess.run(
+                    [bash, "--noprofile", "--norc", "-eo", "pipefail", "-c", stub + step["run"]],
+                    env={
+                        "PATH": os.defpath,
+                        "GITHUB_REPOSITORY": "fidan-lang/fidan",
+                        "ITEM_NUMBER": number,
+                        "ASSIGNEE": step["env"]["ASSIGNEE"],
+                        "RETURNED_ASSIGNEES": returned,
+                        "API_EXIT": str(api_exit),
+                    },
+                    check=False, capture_output=True, text=True, timeout=10,
+                )
+                self.assertEqual(result.returncode == 0, succeeds)
+                if number in {"0", "not-a-number"}:
+                    self.assertEqual(result.stderr, "Expected a positive issue or pull request number.\n")
+                    continue
+                self.assertEqual(result.stderr.splitlines()[:7], [
+                    "api", "--method", "POST", f"repos/fidan-lang/fidan/issues/{number}/assignees",
+                    "--field", "assignees[]=AppSolves", "--jq",
+                ])
+                self.assertIn(".assignees[].login", result.stderr.splitlines())
+                if not succeeds and api_exit == 0:
+                    self.assertIn("GitHub did not add the configured assignee.", result.stderr)
+
     def test_regular_ci_runs_the_actual_cranelift_sweep_on_intel_macos(self):
         document = yaml.safe_load((REPO / ".github/workflows/ci.yaml").read_text(encoding="utf-8"))
         job = document["jobs"]["test"]
