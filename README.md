@@ -229,6 +229,9 @@ program defines one. If no `result` binding exists, a successful run returns
 
 For Rust embedders working from the repository, `crates/fidan-embed` wraps the
 raw C ABI with safe `Vm` / `Value` types and `Result`-based error handling.
+Its API documentation includes runnable examples for evaluation, error
+handling, base-directory imports and value ownership; open it with
+`cargo doc -p fidan-embed --no-deps --open`.
 
 ---
 
