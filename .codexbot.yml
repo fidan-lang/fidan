@@ -8,8 +8,8 @@ authorization:
 review:
   enabled: true
   auto_review: false
-  auto_approve: false
-  request_changes: false
+  auto_approve: true
+  request_changes: true
   model: null
   effort: null
   timeout_minutes: 30
