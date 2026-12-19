@@ -1,0 +1,66 @@
+name: CodexBot
+run-name: CodexBot ${{ inputs.request_id }} ${{ inputs.dispatch_attempt }}
+on:
+  workflow_dispatch:
+    inputs:
+      request_id:
+        description: Backend-bound request id
+        required: true
+        type: string
+      credential_owner:
+        description: Authenticated requester numeric GitHub id
+        required: true
+        type: string
+      installation_id:
+        description: Verified installation credential namespace
+        required: true
+        type: string
+      dispatch_attempt:
+        description: Durable backend dispatch identity
+        required: true
+        type: string
+      credential_check_only:
+        description: Check Environment availability without broker admission or inference
+        required: false
+        type: boolean
+        default: false
+permissions: {}
+concurrency:
+  group: codexbot-credentials
+  cancel-in-progress: false
+jobs:
+  credential-scope:
+    runs-on: ubuntu-latest
+    timeout-minutes: 1
+    permissions: {}
+    steps:
+      - name: Reject credentials outside protected Environments
+        shell: bash
+        env:
+          CODEXBOT_SHARED_CREDENTIAL_PRESENT: ${{ secrets.CODEXBOT_VAULT_KEY != '' ||
+            secrets.CODEXBOT_API_KEY != '' }}
+        run: >
+          node --input-type=module <<'JS'
+
+          if (process.env.CODEXBOT_SHARED_CREDENTIAL_PRESENT !== 'false') {
+            console.error(JSON.stringify({event: 'review_failed', stage: 'environment', code: 'non_environment_credentials_forbidden'}));
+            process.exitCode = 1;
+          }
+
+          JS
+  review:
+    needs:
+      - credential-scope
+    permissions:
+      contents: read
+      id-token: write
+    uses: AppSolves/codexbot/.github/workflows/review.yml@3da7acea85000bab907e51dec5b9cd7cf046c69b
+    secrets:
+      CODEXBOT_VAULT_KEY: ${{ secrets.CODEXBOT_VAULT_KEY }}
+      CODEXBOT_API_KEY: ${{ secrets.CODEXBOT_API_KEY }}
+    with:
+      request_id: ${{ inputs.request_id }}
+      credential_owner: ${{ inputs.credential_owner }}
+      installation_id: ${{ inputs.installation_id }}
+      credential_check_only: ${{ inputs.credential_check_only }}
+      backend: https://codexbot.appsolves.workers.dev
