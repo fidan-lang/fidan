@@ -8,8 +8,8 @@ authorization:
 review:
   enabled: true
   auto_review: false
-  auto_approve: false
-  request_changes: false
+  auto_approve: true
+  request_changes: true
   model: null
   effort: null
   timeout_minutes: 30
@@ -28,10 +28,10 @@ credentials:
   mode: chatgpt
   automatic_reviewer: null
 quotas:
-  user_per_day: 10
-  repository_per_day: 40
-  installation_per_day: 200
+  user_per_day: unlimited
+  repository_per_day: unlimited
+  installation_per_day: unlimited
   concurrent_repository: 1
   concurrent_installation: 4
   cooldown_seconds: 60
-  reruns_per_day: 2
+  reruns_per_day: unlimited
