@@ -10,8 +10,22 @@ pub fn serve() -> Result<()> {
     let mut stdout = std::io::stdout().lock();
 
     loop {
-        let Some(message) = read_message(&mut reader)? else {
+        let Some(message_result) = read_message(&mut reader)? else {
             return Ok(());
+        };
+        let message = match message_result {
+            Ok(message) => message,
+            Err(error) => {
+                write_message(
+                    &mut stdout,
+                    json!({
+                        "jsonrpc": "2.0",
+                        "id": null,
+                        "error": {"code": -32700, "message": error}
+                    }),
+                )?;
+                continue;
+            }
         };
         let Some(method) = message.get("method").and_then(Value::as_str) else {
             continue;
@@ -50,18 +64,7 @@ pub fn serve() -> Result<()> {
                             "jsonrpc": "2.0",
                             "id": id,
                             "result": {
-                                "tools": [
-                                    tool("explain_target_context", "Return grounded explain context for a file/range."),
-                                    tool("get_diagnostics", "Return diagnostics for a file or selected range."),
-                                    tool("module_outline", "Return the top-level outline for a Fidan source file."),
-                                    tool("project_summary", "Return the entry file plus imported project files and top-level items."),
-                                    tool("symbol_info", "Return matching top-level symbol definitions for a file and symbol name."),
-                                    tool("get_call_chain", "Return the static call graph for a Fidan source file."),
-                                    tool("get_type_info", "Return the inferred type map for a Fidan source file."),
-                                    tool("get_runtime_trace", "Return a static source-level trace (not live execution) for a file or selected range."),
-                                    tool("suggest_fix", "Return validated AI fix hunks for a file or selected range without applying them."),
-                                    tool("apply_fix_preview", "Return a unified diff preview for validated AI fix hunks without applying them.")
-                                ]
+                                "tools": tool_catalog()
                             }
                         }),
                     )?;
@@ -69,6 +72,20 @@ pub fn serve() -> Result<()> {
             }
             "tools/call" => {
                 if let Some(id) = id {
+                    let params = match validate_tool_call(&params) {
+                        Ok(params) => params,
+                        Err(error) => {
+                            write_message(
+                                &mut stdout,
+                                json!({
+                                    "jsonrpc": "2.0",
+                                    "id": id,
+                                    "error": {"code": -32602, "message": error}
+                                }),
+                            )?;
+                            continue;
+                        }
+                    };
                     let result = handle_tool_call(&params);
                     match result {
                         Ok(value) => write_message(
@@ -132,6 +149,161 @@ pub fn serve() -> Result<()> {
             }
         }
     }
+}
+
+fn tool_catalog() -> Vec<Value> {
+    [
+        (
+            "explain_target_context",
+            "Return grounded explain context for a file/range.",
+        ),
+        (
+            "get_diagnostics",
+            "Return diagnostics for a file or selected range.",
+        ),
+        (
+            "module_outline",
+            "Return the top-level outline for a Fidan source file.",
+        ),
+        (
+            "project_summary",
+            "Return the entry file plus imported project files and top-level items.",
+        ),
+        (
+            "symbol_info",
+            "Return matching top-level symbol definitions for a file and symbol name.",
+        ),
+        (
+            "get_call_chain",
+            "Return the static call graph for a Fidan source file.",
+        ),
+        (
+            "get_type_info",
+            "Return the inferred type map for a Fidan source file.",
+        ),
+        (
+            "get_runtime_trace",
+            "Return a static source-level trace (not live execution) for a file or selected range.",
+        ),
+        (
+            "suggest_fix",
+            "Return validated AI fix hunks for a file or selected range without applying them.",
+        ),
+        (
+            "apply_fix_preview",
+            "Return a unified diff preview for validated AI fix hunks without applying them.",
+        ),
+    ]
+    .into_iter()
+    .map(|(name, description)| tool(name, description))
+    .collect()
+}
+
+fn validate_tool_call(params: &Value) -> std::result::Result<Value, String> {
+    let mut params = params
+        .as_object()
+        .cloned()
+        .ok_or_else(|| "`params` must be a JSON object".to_string())?;
+    let name = params
+        .get("name")
+        .and_then(Value::as_str)
+        .ok_or_else(|| "tool call requires a string `name`".to_string())?;
+    let selected = tool_catalog()
+        .into_iter()
+        .find(|tool| tool.get("name").and_then(Value::as_str) == Some(name))
+        .ok_or_else(|| format!("unsupported MCP tool `{name}`"))?;
+
+    let empty_arguments = json!({});
+    let arguments = params.get("arguments").unwrap_or(&empty_arguments);
+    let normalized = validate_argument_schema(&selected["inputSchema"], arguments, "arguments")?;
+    params.insert("arguments".to_string(), normalized);
+    Ok(Value::Object(params))
+}
+
+fn validate_argument_schema(
+    schema: &Value,
+    value: &Value,
+    path: &str,
+) -> std::result::Result<Value, String> {
+    match schema.get("type").and_then(Value::as_str) {
+        Some("object") => {
+            let object = value
+                .as_object()
+                .ok_or_else(|| format!("`{path}` must be an object"))?;
+            if let Some(required) = schema.get("required").and_then(Value::as_array) {
+                for key in required {
+                    let key = key.as_str().unwrap_or_default();
+                    if !object.contains_key(key) {
+                        return Err(format!("missing required argument `{key}`"));
+                    }
+                }
+            }
+            let properties = schema.get("properties").and_then(Value::as_object);
+            if schema.get("additionalProperties").and_then(Value::as_bool) == Some(false) {
+                for key in object.keys() {
+                    if properties.is_none_or(|properties| !properties.contains_key(key)) {
+                        return Err(format!("unknown tool argument `{key}`"));
+                    }
+                }
+            }
+            let mut normalized = object.clone();
+            if let Some(properties) = properties {
+                for (key, subschema) in properties {
+                    if let Some(child) = object.get(key) {
+                        normalized.insert(
+                            key.clone(),
+                            validate_argument_schema(subschema, child, &format!("{path}.{key}"))?,
+                        );
+                    }
+                }
+            }
+            Ok(Value::Object(normalized))
+        }
+        Some("string") => {
+            if !value.is_string() {
+                return Err(format!("`{path}` must be a string"));
+            }
+            Ok(value.clone())
+        }
+        Some("integer") => normalize_integer(schema, value, path).map(Value::from),
+        _ => Ok(value.clone()),
+    }
+}
+
+fn normalize_integer(
+    schema: &Value,
+    value: &Value,
+    path: &str,
+) -> std::result::Result<u64, String> {
+    let invalid = || format!("`{path}` must be a non-negative integer");
+    let number = if let Some(number) = value.as_u64() {
+        number
+    } else {
+        let number = value.as_f64().ok_or_else(invalid)?;
+        if !number.is_finite()
+            || number < 0.0
+            || number.fract() != 0.0
+            || number >= 18_446_744_073_709_551_616.0
+        {
+            return Err(invalid());
+        }
+        number as u64
+    };
+
+    if let Some(minimum) = schema.get("minimum").and_then(Value::as_u64)
+        && number < minimum
+    {
+        return Err(format!("`{path}` must be at least {minimum}"));
+    }
+    if let Some(maximum) = schema.get("maximum").and_then(Value::as_u64)
+        && number > maximum
+    {
+        return Err(format!("`{path}` must be at most {maximum}"));
+    }
+    if usize::try_from(number).is_err() {
+        return Err(format!("`{path}` is too large for this platform"));
+    }
+    Ok(number)
 }
 
 fn handle_tool_call(params: &Value) -> Result<Value> {
@@ -293,7 +465,7 @@ fn render_unified_diff(file: &std::path::Path, hunks: &[fidan_driver::AiFixHunk]
     out
 }
 
-fn read_message(reader: &mut impl BufRead) -> Result<Option<Value>> {
+fn read_message(reader: &mut impl BufRead) -> Result<Option<std::result::Result<Value, String>>> {
     const MAX_MCP_MESSAGE_BYTES: usize = 8 * 1024 * 1024;
     let mut line = String::new();
     loop {
@@ -311,7 +483,8 @@ fn read_message(reader: &mut impl BufRead) -> Result<Option<Value>> {
         if payload.is_empty() {
             continue;
         }
-        let value = serde_json::from_str(payload).context("invalid MCP JSON-RPC message")?;
+        let value = serde_json::from_str(payload)
+            .map_err(|error| format!("invalid JSON-RPC message: {error}"));
         return Ok(Some(value));
     }
 }
@@ -363,11 +536,11 @@ fn tool(name: &str, description: &str) -> Value {
     ) {
         properties.insert(
             "line_start".to_string(),
-            json!({"type": "integer", "minimum": 1, "description": "Optional first source line, 1-based"}),
+            json!({"type": "integer", "minimum": 1, "maximum": usize::MAX as u64, "description": "Optional first source line, 1-based"}),
         );
         properties.insert(
             "line_end".to_string(),
-            json!({"type": "integer", "minimum": 1, "description": "Optional last source line, 1-based"}),
+            json!({"type": "integer", "minimum": 1, "maximum": usize::MAX as u64, "description": "Optional last source line, 1-based"}),
         );
     }
     if matches!(name, "suggest_fix" | "apply_fix_preview") {
@@ -400,7 +573,7 @@ fn required_path(args: &serde_json::Map<String, Value>, key: &str) -> Result<Pat
 fn optional_usize(args: &serde_json::Map<String, Value>, key: &str) -> Option<usize> {
     args.get(key)
         .and_then(Value::as_u64)
-        .map(|value| value as usize)
+        .and_then(|value| usize::try_from(value).ok())
 }
 
 fn optional_string(args: &serde_json::Map<String, Value>, key: &str) -> Option<String> {
