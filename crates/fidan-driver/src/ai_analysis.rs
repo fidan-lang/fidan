@@ -116,6 +116,10 @@ pub struct AiSymbolRef {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct AiDiagnosticSummary {
+    /// Source file containing this diagnostic. Absent in legacy protocol-1
+    /// payloads, in which case consumers fall back to the requested entry file.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub file: Option<PathBuf>,
     pub severity: String,
     pub code: String,
     pub message: String,
@@ -304,4 +308,50 @@ pub struct AiStructuredExplanation {
     pub underlying_behaviour: String,
     pub model: Option<String>,
     pub provider: Option<String>,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn legacy_diagnostic_summary_without_file_deserializes_to_none() {
+        let legacy = r#"{
+            "severity": "error",
+            "code": "E0101",
+            "message": "undefined name `x`",
+            "line": 4
+        }"#;
+        let parsed: AiDiagnosticSummary =
+            serde_json::from_str(legacy).expect("legacy diagnostic payload should deserialize");
+        assert_eq!(parsed.file, None);
+        assert_eq!(parsed.severity, "error");
+        assert_eq!(parsed.code, "E0101");
+        assert_eq!(parsed.message, "undefined name `x`");
+        assert_eq!(parsed.line, 4);
+
+        let reserialized: serde_json::Value =
+            serde_json::to_value(&parsed).expect("serialize diagnostic summary");
+        assert!(
+            reserialized.get("file").is_none(),
+            "file: None should be omitted when serializing: {reserialized}"
+        );
+    }
+
+    #[test]
+    fn diagnostic_summary_with_file_round_trips() {
+        let diag = AiDiagnosticSummary {
+            file: Some(PathBuf::from("dep.fdn")),
+            severity: "error".to_string(),
+            code: "E0201".to_string(),
+            message: "type mismatch".to_string(),
+            line: 7,
+        };
+        let encoded = serde_json::to_string(&diag).expect("serialize diagnostic with file");
+        let decoded: AiDiagnosticSummary =
+            serde_json::from_str(&encoded).expect("deserialize diagnostic with file");
+        assert_eq!(decoded.file, Some(PathBuf::from("dep.fdn")));
+        assert_eq!(decoded.code, "E0201");
+        assert_eq!(decoded.line, 7);
+    }
 }

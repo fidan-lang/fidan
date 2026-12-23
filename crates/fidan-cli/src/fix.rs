@@ -402,6 +402,7 @@ fn analyze_source_state(source: &str, source_name: &str) -> Result<SourceDiagnos
             .count()
             + 1;
         summaries.push(fidan_driver::AiDiagnosticSummary {
+            file: Some(PathBuf::from(source_name)),
             severity: format!("{:?}", d.severity).to_lowercase(),
             code: d.code.clone(),
             message: d.message.clone(),

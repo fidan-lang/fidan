@@ -241,6 +241,20 @@ fn run_fix_suggestion(
             provider: None,
         });
     }
+    if context
+        .diagnostics
+        .iter()
+        .all(|diag| !provider::diagnostic_belongs_to_target(file, diag))
+    {
+        return Ok(fidan_driver::AiFixResult {
+            summary:
+                "No single-file fixes applicable; all reported diagnostics belong to imported files."
+                    .to_string(),
+            hunks: vec![],
+            model: None,
+            provider: None,
+        });
+    }
     let cfg = config::load()?;
     provider::run_fix(
         &cfg,
