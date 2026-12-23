@@ -24,6 +24,7 @@ pub use ai_analysis::{
     AiRuntimeTrace, AiStructuredExplanation, AiSymbolInfo, AiSymbolRef, AiTraceStep, AiTypeMap,
     AiTypedBinding,
 };
+pub use fidan_config::native::executable_path;
 pub use frontend::{
     FrontendOutput, ImportFilter, ResolvedImport, UnresolvedImport, bind_hir_file_imports,
     collect_file_import_paths, collect_file_import_paths_with_root, compile_file_to_mir,

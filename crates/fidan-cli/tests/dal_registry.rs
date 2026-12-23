@@ -787,3 +787,444 @@ fn oversized_registry_json_is_bounded_and_does_not_write_project_state() {
     assert!(String::from_utf8_lossy(&output.stderr).contains("8 MiB limit"));
     assert!(!sandbox.0.join("dal.lock").exists());
 }
+
+const CLI_BROKEN_SOURCE: &str = "var broken oftype integer = \"wrong\"\n";
+
+/// Archive for a package that declares a CLI entry, with a controllable source.
+fn cli_package(name: &str, version: &str, source: &str) -> Vec<u8> {
+    cli_package_named(name, version, source, None)
+}
+
+fn cli_package_named(name: &str, version: &str, source: &str, cli_name: Option<&str>) -> Vec<u8> {
+    let cli_name = cli_name
+        .map(|name| format!("name = {name:?}\n"))
+        .unwrap_or_default();
+    let manifest = format!(
+        "[package]\nname = \"{name}\"\nversion = \"{version}\"\n[cli]\n{cli_name}entry = \"src/init.fdn\"\n"
+    );
+    let source = source.as_bytes();
+    let mut tar = tar::Builder::new(Vec::new());
+    let files = vec![("dal.toml", manifest.as_bytes()), ("src/init.fdn", source)];
+    for (file, bytes) in files {
+        let mut header = tar::Header::new_gnu();
+        header.set_mode(0o644);
+        header.set_size(bytes.len() as u64);
+        header.set_cksum();
+        tar.append_data(&mut header, format!("{name}-{version}/{file}"), bytes)
+            .unwrap();
+    }
+    let mut gzip = GzEncoder::new(Vec::new(), Compression::default());
+    gzip.write_all(&tar.into_inner().unwrap()).unwrap();
+    gzip.finish().unwrap()
+}
+
+/// Single-version registry routes, parameterized by version.
+fn versioned_routes(version: &str, archive: Vec<u8>) -> BTreeMap<String, Vec<u8>> {
+    BTreeMap::from([
+        (
+            "/index/demo".to_string(),
+            serde_json::to_vec(&serde_json::json!({
+                "name": "demo",
+                "vers": version,
+                "deps": [],
+                "cksum": digest(&archive),
+                "yanked": false,
+            }))
+            .unwrap(),
+        ),
+        (
+            format!("/packages/demo/versions/{version}/download"),
+            archive,
+        ),
+    ])
+}
+
+fn cli_binary_path(root: &Path) -> PathBuf {
+    let suffix = if cfg!(windows) { ".exe" } else { "" };
+    root.join(".dal").join("bin").join(format!("init{suffix}"))
+}
+
+/// Version-distinct CLI source so update tests can assert the binary was
+/// actually replaced (compile output embeds the printed version).
+fn cli_good_source(version: &str) -> String {
+    format!("action main {{\n    print(\"cli-{version}\")\n}}\n\nmain()\n")
+}
+
+#[test]
+fn failed_cli_compile_preserves_manifest_lock_and_adds_no_binary() {
+    let sandbox = Sandbox::new();
+    let original_manifest = fs::read_to_string(sandbox.0.join("dal.toml")).unwrap();
+
+    let broken = Registry::new(versioned_routes(
+        "1.0.0",
+        cli_package("demo", "1.0.0", CLI_BROKEN_SOURCE),
+    ));
+    let output = cli(
+        &sandbox.0,
+        &["dal", "add", "demo", "--registry", &broken.base],
+    );
+    assert!(
+        !output.status.success(),
+        "broken CLI package should fail to add"
+    );
+    assert_eq!(
+        fs::read_to_string(sandbox.0.join("dal.toml")).unwrap(),
+        original_manifest,
+        "manifest must be byte-identical after a failed CLI compile"
+    );
+    assert!(
+        !sandbox.0.join("dal.lock").exists(),
+        "lockfile must not be created by a failed CLI compile"
+    );
+    assert!(!cli_binary_path(&sandbox.0).exists());
+    let bin_dir = sandbox.0.join(".dal/bin");
+    if bin_dir.is_dir() {
+        assert!(
+            fs::read_dir(&bin_dir).unwrap().next().is_none(),
+            "no staging leftovers may remain in the bin directory"
+        );
+    }
+
+    // Safe retry against a fixed package must succeed from the preserved state.
+    let good = Registry::new(versioned_routes(
+        "1.0.0",
+        cli_package("demo", "1.0.0", &cli_good_source("1.0.0")),
+    ));
+    let retry = cli(
+        &sandbox.0,
+        &["dal", "add", "demo", "--registry", &good.base, "--force"],
+    );
+    assert_success(&retry);
+    assert!(cli_binary_path(&sandbox.0).exists());
+}
+
+#[test]
+fn failed_cli_update_preserves_previous_binary_and_metadata() {
+    let sandbox = Sandbox::new();
+    let good = Registry::new(versioned_routes(
+        "1.0.0",
+        cli_package("demo", "1.0.0", &cli_good_source("1.0.0")),
+    ));
+    assert_success(&cli(
+        &sandbox.0,
+        &["dal", "add", "demo", "--registry", &good.base],
+    ));
+
+    let binary_path = cli_binary_path(&sandbox.0);
+    let binary_before = fs::read(&binary_path).unwrap();
+    let manifest_before = fs::read_to_string(sandbox.0.join("dal.toml")).unwrap();
+    let lock_before = fs::read_to_string(sandbox.0.join("dal.lock")).unwrap();
+
+    let broken_next = Registry::new(versioned_routes(
+        "1.0.1",
+        cli_package("demo", "1.0.1", CLI_BROKEN_SOURCE),
+    ));
+    let output = cli(
+        &sandbox.0,
+        &[
+            "dal",
+            "add",
+            "demo",
+            "--version",
+            "1.0.1",
+            "--registry",
+            &broken_next.base,
+        ],
+    );
+    assert!(
+        !output.status.success(),
+        "broken CLI update should fail to add"
+    );
+    assert_eq!(fs::read(&binary_path).unwrap(), binary_before);
+    assert_eq!(
+        fs::read_to_string(sandbox.0.join("dal.toml")).unwrap(),
+        manifest_before
+    );
+    assert_eq!(
+        fs::read_to_string(sandbox.0.join("dal.lock")).unwrap(),
+        lock_before
+    );
+    let bin_dir = sandbox.0.join(".dal/bin");
+    let leftovers: Vec<String> = fs::read_dir(&bin_dir)
+        .unwrap()
+        .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
+        .collect();
+    assert!(
+        leftovers
+            .iter()
+            .all(|name| name == "init" || name == "init.exe"),
+        "no staging or backup leftovers may remain: {leftovers:?}"
+    );
+}
+
+#[test]
+fn failed_global_cli_add_preserves_global_roots_and_lock() {
+    let sandbox = Sandbox::new();
+    let home = sandbox.0.join("isolated-home");
+    let broken = Registry::new(versioned_routes(
+        "1.0.0",
+        cli_package("demo", "1.0.0", CLI_BROKEN_SOURCE),
+    ));
+    let output = cli(
+        &sandbox.0,
+        &["dal", "add", "demo", "--global", "--registry", &broken.base],
+    );
+    assert!(!output.status.success());
+    assert!(!home.join("dal/global.toml").exists());
+    assert!(!home.join("dal/global.lock").exists());
+    let suffix = if cfg!(windows) { ".exe" } else { "" };
+    assert!(!home.join("bin").join(format!("init{suffix}")).exists());
+}
+
+#[test]
+fn successful_cli_update_replaces_binary_and_leaves_no_backups() {
+    let sandbox = Sandbox::new();
+    let v1 = Registry::new(versioned_routes(
+        "1.0.0",
+        cli_package("demo", "1.0.0", &cli_good_source("1.0.0")),
+    ));
+    assert_success(&cli(
+        &sandbox.0,
+        &["dal", "add", "demo", "--registry", &v1.base],
+    ));
+    let binary_path = cli_binary_path(&sandbox.0);
+    let v1_bytes = fs::read(&binary_path).unwrap();
+
+    let v2 = Registry::new(versioned_routes(
+        "1.0.1",
+        cli_package("demo", "1.0.1", &cli_good_source("1.0.1")),
+    ));
+    let output = cli(
+        &sandbox.0,
+        &[
+            "dal",
+            "add",
+            "demo",
+            "--version",
+            "1.0.1",
+            "--registry",
+            &v2.base,
+        ],
+    );
+    assert_success(&output);
+    assert!(
+        String::from_utf8_lossy(&output.stdout).contains("demo@1.0.1"),
+        "successful update output should report the installed version"
+    );
+
+    let v2_bytes = fs::read(&binary_path).unwrap();
+    assert_ne!(v1_bytes, v2_bytes, "updated binary must be replaced");
+    let manifest = fs::read_to_string(sandbox.0.join("dal.toml")).unwrap();
+    assert!(manifest.contains("1.0.1"));
+    let lock = fs::read_to_string(sandbox.0.join("dal.lock")).unwrap();
+    assert!(lock.contains("1.0.1"));
+    let bin_dir = sandbox.0.join(".dal/bin");
+    let leftovers: Vec<String> = fs::read_dir(&bin_dir)
+        .unwrap()
+        .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
+        .collect();
+    assert!(
+        leftovers
+            .iter()
+            .all(|name| name == "init" || name == "init.exe"),
+        "no staging or retained backups may remain after a successful update: {leftovers:?}"
+    );
+}
+
+#[test]
+fn metadata_commit_failure_restores_previous_binary_state() {
+    let sandbox = Sandbox::new();
+    let v1 = Registry::new(versioned_routes(
+        "1.0.0",
+        cli_package("demo", "1.0.0", &cli_good_source("1.0.0")),
+    ));
+    assert_success(&cli(
+        &sandbox.0,
+        &["dal", "add", "demo", "--registry", &v1.base],
+    ));
+    let binary_path = cli_binary_path(&sandbox.0);
+    let binary_before = fs::read(&binary_path).unwrap();
+    let manifest_path = sandbox.0.join("dal.toml");
+    let manifest_before = fs::read_to_string(&manifest_path).unwrap();
+
+    // Make the metadata commit fail after the CLI promotion has succeeded:
+    // a read-only manifest is refused by write_atomic, so write_project_state
+    // errors while the promoted binary is already in place. The handler must
+    // restore the previous binary and leave the metadata untouched.
+    let original_permissions = fs::metadata(&manifest_path).unwrap().permissions();
+    let mut readonly = original_permissions.clone();
+    readonly.set_readonly(true);
+    fs::set_permissions(&manifest_path, readonly).unwrap();
+
+    let v2 = Registry::new(versioned_routes(
+        "1.0.1",
+        cli_package("demo", "1.0.1", &cli_good_source("1.0.1")),
+    ));
+    let output = cli(
+        &sandbox.0,
+        &[
+            "dal",
+            "add",
+            "demo",
+            "--version",
+            "1.0.1",
+            "--registry",
+            &v2.base,
+        ],
+    );
+    assert!(
+        !output.status.success(),
+        "a metadata commit failure must fail the add"
+    );
+    assert_eq!(fs::read(&binary_path).unwrap(), binary_before);
+    assert_eq!(fs::read_to_string(&manifest_path).unwrap(), manifest_before);
+    let lock = fs::read_to_string(sandbox.0.join("dal.lock")).unwrap();
+    assert!(lock.contains("1.0.0"));
+    assert!(!lock.contains("1.0.1"));
+    let bin_dir = sandbox.0.join(".dal/bin");
+    let leftovers: Vec<String> = fs::read_dir(&bin_dir)
+        .unwrap()
+        .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
+        .collect();
+    assert!(
+        leftovers
+            .iter()
+            .all(|name| name == "init" || name == "init.exe"),
+        "no staging or backup leftovers may remain: {leftovers:?}"
+    );
+
+    // Restore the original permissions (mode on Unix, attributes on Windows)
+    // so the sandbox can clean itself up; set_readonly(false) alone would
+    // make the file world-writable on Unix.
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mut restored = fs::metadata(&manifest_path).unwrap().permissions();
+        restored.set_mode(original_permissions.mode());
+        fs::set_permissions(&manifest_path, restored).unwrap();
+    }
+    #[cfg(windows)]
+    fs::set_permissions(&manifest_path, original_permissions).unwrap();
+}
+
+#[test]
+fn cli_update_preserves_explicit_executable_names() {
+    #[cfg(windows)]
+    let cases = [
+        ("tool.exe", "tool.exe"),
+        ("tool.EXE", "tool.EXE"),
+        ("my.tool", "my.exe"),
+    ];
+    #[cfg(not(windows))]
+    let cases = [
+        ("tool.exe", "tool.exe"),
+        ("tool.EXE", "tool.EXE"),
+        ("my.tool", "my.tool"),
+    ];
+    for (name, expected) in cases {
+        let sandbox = Sandbox::new();
+        let binary = sandbox.0.join(".dal/bin").join(expected);
+        let mut previous = None;
+        for version in ["1.0.0", "1.0.1"] {
+            let registry = Registry::new(versioned_routes(
+                version,
+                cli_package_named("demo", version, &cli_good_source(version), Some(name)),
+            ));
+            assert_success(&cli(
+                &sandbox.0,
+                &[
+                    "dal",
+                    "add",
+                    "demo",
+                    "--version",
+                    version,
+                    "--registry",
+                    &registry.base,
+                ],
+            ));
+            assert!(
+                binary.is_file(),
+                "expected {expected}, found {:?}",
+                fs::read_dir(binary.parent().unwrap())
+                    .unwrap()
+                    .map(|e| e.unwrap().file_name())
+                    .collect::<Vec<_>>()
+            );
+            let bytes = fs::read(&binary).unwrap();
+            if let Some(previous) = previous {
+                assert_ne!(bytes, previous, "update must replace the named executable");
+            }
+            previous = Some(bytes);
+            let output = Command::new(&binary).output().unwrap();
+            assert_success(&output);
+            assert_eq!(
+                String::from_utf8_lossy(&output.stdout).trim(),
+                format!("cli-{version}")
+            );
+            assert_eq!(fs::read_dir(binary.parent().unwrap()).unwrap().count(), 1);
+        }
+        assert_success(&cli(&sandbox.0, &["dal", "remove", "demo", "--confirm"]));
+        assert!(
+            !binary.exists(),
+            "removal must use the installed executable name {expected}"
+        );
+    }
+}
+
+#[test]
+fn failed_cli_link_preserves_metadata_binary_and_cleans_staging() {
+    let sandbox = Sandbox::new();
+    let good = Registry::new(versioned_routes(
+        "1.0.0",
+        cli_package("demo", "1.0.0", &cli_good_source("1.0.0")),
+    ));
+    assert_success(&cli(
+        &sandbox.0,
+        &["dal", "add", "demo", "--registry", &good.base],
+    ));
+    let paths = [
+        sandbox.0.join("dal.toml"),
+        sandbox.0.join("dal.lock"),
+        cli_binary_path(&sandbox.0),
+    ];
+    let before = paths
+        .iter()
+        .map(|path| fs::read(path).unwrap())
+        .collect::<Vec<_>>();
+    let source = "@extern(\"fidan_missing_library_for_dal_link_regression\", symbol = \"fidan_missing_symbol\")\naction missing returns integer\nprint(missing())\n";
+    let broken = Registry::new(versioned_routes(
+        "1.0.1",
+        cli_package("demo", "1.0.1", source),
+    ));
+    let output = cli(
+        &sandbox.0,
+        &[
+            "dal",
+            "add",
+            "demo",
+            "--version",
+            "1.0.1",
+            "--registry",
+            &broken.base,
+        ],
+    );
+    assert!(!output.status.success());
+    assert!(
+        String::from_utf8_lossy(&output.stderr).contains("linker failed"),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    for (path, bytes) in paths.iter().zip(before) {
+        assert_eq!(
+            fs::read(path).unwrap(),
+            bytes,
+            "{} changed after failed link",
+            path.display()
+        );
+    }
+    assert_eq!(
+        fs::read_dir(sandbox.0.join(".dal/bin")).unwrap().count(),
+        1,
+        "failed link must leave only the previous executable"
+    );
+}

@@ -26,17 +26,7 @@ pub fn compile(
             opts.input
                 .with_extension(if cfg!(windows) { "exe" } else { "" })
         });
-        #[cfg(windows)]
-        let raw = if raw
-            .extension()
-            .map(|e| e.eq_ignore_ascii_case("exe"))
-            .unwrap_or(false)
-        {
-            raw
-        } else {
-            raw.with_extension("exe")
-        };
-        raw
+        fidan_config::native::executable_path(&raw)
     };
 
     match opts.mode {

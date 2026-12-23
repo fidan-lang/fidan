@@ -2,6 +2,19 @@
 
 use std::path::{Path, PathBuf};
 
+/// Apply the native compiler's executable naming without duplicating an explicit suffix.
+pub fn executable_path(path: &Path) -> PathBuf {
+    if cfg!(windows)
+        && !path
+            .extension()
+            .is_some_and(|extension| extension.eq_ignore_ascii_case("exe"))
+    {
+        path.with_extension("exe")
+    } else {
+        path.to_path_buf()
+    }
+}
+
 pub const WINDOWS_RUNTIME_SYSTEM_LIBS: &[&str] = &[
     "kernel32.lib",
     "ucrt.lib",
@@ -89,6 +102,27 @@ pub fn windows_runtime_dll(executable: &Path) -> Option<PathBuf> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn executable_names_follow_the_native_compiler_contract() {
+        #[cfg(windows)]
+        let cases = [
+            ("out/tool", "out/tool.exe"),
+            ("out/tool.exe", "out/tool.exe"),
+            ("out/tool.EXE", "out/tool.EXE"),
+            ("out/my.tool", "out/my.exe"),
+        ];
+        #[cfg(not(windows))]
+        let cases = [
+            ("out/tool", "out/tool"),
+            ("out/tool.exe", "out/tool.exe"),
+            ("out/tool.EXE", "out/tool.EXE"),
+            ("out/my.tool", "out/my.tool"),
+        ];
+        for (input, expected) in cases {
+            assert_eq!(executable_path(Path::new(input)), Path::new(expected));
+        }
+    }
 
     #[test]
     fn runtime_lookup_supports_cargo_layouts_without_searching_unrelated_ancestors() {
