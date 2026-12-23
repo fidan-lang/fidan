@@ -661,103 +661,82 @@ fn mcp_apply_fix_preview_returns_unified_diff() {
     assert!(diff.contains("+    print(\"hello\")"));
 }
 
-fn infer_cargo_build_layout(helper_exe: &Path) -> (PathBuf, Option<String>, String) {
-    let profile_dir = helper_exe
-        .parent()
-        .expect("helper executable should have a parent dir");
-    let profile_name = profile_dir
-        .file_name()
-        .and_then(|name| name.to_str())
-        .expect("profile directory should have a UTF-8 name")
-        .to_string();
-    let parent = profile_dir
-        .parent()
-        .expect("profile directory should have a parent target dir");
-
-    let is_target_root =
-        |dir: &Path| dir.join(".rustc_info.json").is_file() || dir.join("CACHEDIR.TAG").is_file();
-
-    if is_target_root(parent) {
-        (parent.to_path_buf(), None, profile_name)
-    } else if let Some(grandparent) = parent.parent()
-        && is_target_root(grandparent)
-    {
-        let triple = parent
-            .file_name()
-            .and_then(|name| name.to_str())
-            .expect("target triple directory should have a UTF-8 name")
-            .to_string();
-        (grandparent.to_path_buf(), Some(triple), profile_name)
-    } else {
-        (parent.to_path_buf(), None, profile_name)
-    }
-}
-
 fn real_fidan_exe() -> PathBuf {
     static BIN: std::sync::OnceLock<PathBuf> = std::sync::OnceLock::new();
-    BIN.get_or_init(|| {
-        if let Ok(path) = std::env::var("FIDAN_EXE")
-            && !path.trim().is_empty()
-        {
-            return PathBuf::from(path);
-        }
-        let helper_exe = PathBuf::from(env!("CARGO_BIN_EXE_fidan-ai-analysis-helper"));
-        let (target_dir, target_triple, profile_name) = infer_cargo_build_layout(&helper_exe);
-        let workspace_root = Path::new(env!("CARGO_MANIFEST_DIR"))
-            .parent()
-            .and_then(Path::parent)
-            .expect("workspace root");
+    BIN.get_or_init(|| resolve_fidan_exe(std::env::var("FIDAN_EXE").ok().as_deref()))
+        .clone()
+}
 
-        let mut cmd = Command::new(env!("CARGO"));
-        cmd.args([
-            "build",
-            "--locked",
-            "-p",
-            "fidan-cli",
-            "--bin",
-            "fidan",
-            "--message-format=json-render-diagnostics",
-        ])
-        .current_dir(workspace_root)
-        .arg("--target-dir")
-        .arg(&target_dir);
-        if let Some(triple) = target_triple {
-            cmd.arg("--target").arg(triple);
-        }
-        match profile_name.as_str() {
-            "debug" => {}
-            "release" => {
-                cmd.arg("--release");
-            }
-            other => {
-                cmd.arg("--profile").arg(other);
-            }
-        }
+fn resolve_fidan_exe(explicit: Option<&str>) -> PathBuf {
+    if let Some(path) = explicit.filter(|path| !path.trim().is_empty()) {
+        return PathBuf::from(path);
+    }
 
-        let output = cmd
-            .output()
-            .expect("build fidan-cli binary for real-compiler MCP test");
+    let output = fidan_build_command()
+        .output()
+        .expect("build fidan-cli binary for real-compiler MCP test");
+    assert!(
+        output.status.success(),
+        "cargo build -p fidan-cli failed:\n{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+
+    let built_exe = String::from_utf8_lossy(&output.stdout)
+        .lines()
+        .filter_map(|line| serde_json::from_str::<Value>(line).ok())
+        .filter(|msg| msg["reason"] == "compiler-artifact")
+        .find(|msg| msg["target"]["name"] == "fidan")
+        .and_then(|msg| msg["executable"].as_str().map(PathBuf::from))
+        .expect("cargo build did not report a `fidan` binary executable");
+    assert!(
+        built_exe.is_file(),
+        "expected built fidan binary at {}",
+        built_exe.display()
+    );
+    built_exe
+}
+
+fn fidan_build_command() -> Command {
+    // Cargo may tag both the target root and its triple subdirectory with CACHEDIR.TAG.
+    // Let Cargo apply its configuration and use the executable it actually reports.
+    let workspace_root = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .parent()
+        .and_then(Path::parent)
+        .expect("workspace root");
+
+    let mut cmd = Command::new(env!("CARGO"));
+    cmd.args([
+        "build",
+        "--locked",
+        "-p",
+        "fidan-cli",
+        "--bin",
+        "fidan",
+        "--message-format=json-render-diagnostics",
+    ])
+    .current_dir(workspace_root);
+    cmd
+}
+
+#[test]
+fn explicit_fidan_exe_overrides_the_workspace_build() {
+    let path = Path::new("custom profile").join("fidan");
+    assert_eq!(resolve_fidan_exe(path.to_str()), path);
+}
+
+#[test]
+fn default_build_leaves_target_and_profile_to_cargo() {
+    let cmd = fidan_build_command();
+    for arg in cmd.get_args() {
+        let arg = arg.to_string_lossy();
         assert!(
-            output.status.success(),
-            "cargo build -p fidan-cli failed:\n{}",
-            String::from_utf8_lossy(&output.stderr)
+            !matches!(
+                arg.split('=').next().unwrap(),
+                "--target-dir" | "--target" | "--profile" | "--release" | "-r"
+            ),
+            "unexpected Cargo override: {arg}"
         );
-
-        let built_exe = String::from_utf8_lossy(&output.stdout)
-            .lines()
-            .filter_map(|line| serde_json::from_str::<Value>(line).ok())
-            .filter(|msg| msg["reason"] == "compiler-artifact")
-            .find(|msg| msg["target"]["name"] == "fidan")
-            .and_then(|msg| msg["executable"].as_str().map(PathBuf::from))
-            .expect("cargo build did not report a `fidan` binary executable");
-        assert!(
-            built_exe.is_file(),
-            "expected built fidan binary at {}",
-            built_exe.display()
-        );
-        built_exe
-    })
-    .clone()
+    }
 }
 
 fn extract_check_codes(stderr: &str) -> std::collections::BTreeSet<String> {
